@@ -18,6 +18,6 @@ object Versions {
 
   val Upickle = "2.0.0"
 
-  val ScalaTest = "3.2.19"
+  val ScalaTest = "3.2.20"
 
 }
