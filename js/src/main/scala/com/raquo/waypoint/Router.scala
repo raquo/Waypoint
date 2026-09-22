@@ -4,8 +4,6 @@ import com.raquo.laminar.api.L._
 import com.raquo.waypoint.navigation.{NavigationKind, NavigationRequest, PendingNavigation, UndoExpectation}
 import org.scalajs.dom
 
-import scala.scalajs.js
-import scala.scalajs.js.JSON
 import scala.util.{Failure, Success, Try}
 
 /**
@@ -121,7 +119,6 @@ class Router[BasePage](
   /** Note: this can be in an errored state if:
     *  - initial [[currentUrl]] does not match [[origin]]
     *  - [[routeFallback]] was invoked and threw an Exception
-    *  - [[codec.deserializeFallback]] was invoked and threw an Exception
     */
   val currentPageSignal: StrictSignal[BasePage] = {
     val forcedPage = forcePageBus.events.map { page =>
@@ -482,12 +479,18 @@ class Router[BasePage](
             destinationIndex = destinationNavigationIndex
           ))
         case None =>
-          // Malformed history API state. We can't know its position in history,
-          // so we treat it like a hash change: best-effort, assume forward.
-          val page = codec.deserializeFallback(ev.state)
+          // A non-null history state we can't decode into a page. The URL is authoritative on
+          // popState, so we recover the page from it, as the null-state (hashChange) branch does.
+          AirstreamError.sendUnhandledError(
+            HistoryCodec.invalidStateException(ev.state)
+          )
+          val page = pageForAbsoluteUrl(currentUrl).getOrElse(routeFallback(currentUrl))
+          // No index survived to place the entry by, so we assume forward, as for a hash change.
+          // The commit then re-stamps this entry into `index|data` form, so a later back / forward
+          // onto it decodes normally.
           submitBrowserNavigation(new NavigationRequest[BasePage](
             page = page,
-            kind = NavigationKind.HashChange, // #TODO[block] Why HashChange?
+            kind = NavigationKind.HashChange,
             relativeUrl = relativeUrl,
             pageTitle = getPageTitle(page),
             destinationIndex = browserOriginIndex + 1
@@ -529,7 +532,17 @@ class Router[BasePage](
 
     Try(preventNavigation(nav)) match {
       case Success(stream) =>
-        val subscription = stream.take(1).foreach(prevent => resolveNavigation(pending, prevent))(using owner)
+        val subscription = stream
+          // A guard stream that *emits* an error is handled the same way as a guard that *throws*
+          // synchronously (the `Failure` branch below): report it as an unhandled Airstream error
+          // and fail open. Without this the error would never resolve the pending navigation, and
+          // the router would stay blocked forever.
+          .recover[Boolean] { case err =>
+            AirstreamError.sendUnhandledError(err)
+            Some(false) // fail open
+          }
+          .take(1)
+          .foreach(prevent => resolveNavigation(pending, prevent))(using owner)
         // A synchronous guard (the common `EventStream.fromValue` case) has already resolved this
         // navigation by now, before we ever got hold of its subscription.
         if (pending.isResolved) {

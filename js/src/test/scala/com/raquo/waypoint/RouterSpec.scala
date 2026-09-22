@@ -1,8 +1,11 @@
 package com.raquo.waypoint
 
+import com.raquo.airstream.core.AirstreamError
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.fixtures.{AppPage, AppRouterFixture, HistoryProbe, UnitSpec}
+
+import scala.collection.mutable
 
 /** Tests of router-initiated navigation (`pushState` / `replaceState`), and of the
   * `preventNavigation` guard as it applies to them.
@@ -87,6 +90,50 @@ class RouterSpec extends UnitSpec with AppRouterFixture {
     // ...and it takes index 1, i.e. the prevented navigation did not consume an index.
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
     HistoryProbe.length shouldBe (entriesBefore + 1)
+  }
+
+  it("an async guard stream that errors fails open, reports the error, and does not wedge the router") {
+
+    // A guard that *emits an error* (as opposed to answering true/false) is treated like a guard
+    // that throws synchronously: the navigation is allowed (fail open, matching the synchronous
+    // path), the error is surfaced as an unhandled Airstream error rather than swallowed, and the
+    // pending navigation is resolved so the router is not blocked forever.
+    val err = new Exception("guard boom")
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+    try {
+      val guardBus = new EventBus[Boolean]
+      val router = makeRouter(preventNavigation = _ => guardBus.events)
+      val entriesBefore = HistoryProbe.length
+
+      router.pushState(LoginPage)
+
+      // Still pending — nothing has committed while the guard has neither answered nor errored.
+      expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+      HistoryProbe.length shouldBe entriesBefore
+
+      guardBus.writer.onError(err) // the guard stream errors instead of answering
+
+      // Fail open: the navigation is committed, not blocked...
+      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+      HistoryProbe.length shouldBe (entriesBefore + 1)
+
+      // ...and the error is reported, not silently dropped.
+      unhandledErrors should contain (err)
+
+      // The router is not wedged: a following navigation is deferred to the guard as usual, and
+      // commits once the guard answers.
+      router.pushState(SignupPage)
+      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1) // still pending
+      guardBus.emit(false) // allow
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+    } finally {
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+    }
   }
 
   it("a guard can prevent pushState conditionally, letting other navigations through") {

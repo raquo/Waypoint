@@ -10,19 +10,15 @@ import scala.util.Try
   *
   * @param deserializePage     - parse the result of [[serializePage]] back into a page.
   *                              This is called when user navigates using browser back / forward buttons and we load
-  *                              history state
-  *                              If you throw here, [[deserializeFallback]] will be called instead.
-  *
-  * @param deserializeFallback - receives raw state from History API as input and returns a page to render when
-  *                              the entry in the history can not be deserialized using [[deserializePage]].
-  *                              If you want to perform any logic (such as redirects) in case of this fallback,
-  *                              put it in the renderer (whatever you have responding to router.\$currentPage).
+  *                              history state.
+  *                              If this throws, the entry is treated as undecodable: the router recovers the page
+  *                              from the current URL (via its routes / `routeFallback`) and reports the failure via
+  *                              Airstream's unhandled errors. See [[Router.handlePopState]].
   *
   */
 class HistoryCodec[BasePage](
   serializePage: BasePage => String,
   deserializePage: String => BasePage,
-  val deserializeFallback: Any => BasePage = HistoryCodec.throwOnInvalidState, // ()
 ) {
 
   def encodeState(
@@ -32,15 +28,19 @@ class HistoryCodec[BasePage](
     s"$navigationIndex|${serializePage(page)}"
   }
 
-  /** (rawHistoryApiState -> Option(navigationIndex, page) */
+  /** (rawHistoryApiState -> Option(navigationIndex, page)
+    *
+    * Returns `None` when the state is not one Waypoint can decode: it is not our `index|data`
+    * string, or [[deserializePage]] throws on the `data`. This never throws. The caller then
+    * recovers the page from the URL (see [[Router.handlePopState]]); a non-null state that fails
+    * to decode is separately reported via Airstream's unhandled errors as a monitoring signal.
+    */
   def decodeState(state: Any): Option[(Int, BasePage)] = {
     (state: Any) match {
       case stateStr: String =>
-        decodeIndex(stateStr).map { idx =>
+        decodeIndex(stateStr).flatMap { idx =>
           val separatorIndex = stateStr.indexOf('|')
-          val decodedPageTry =
-            Try(deserializePage(stateStr.substring(separatorIndex + 1)))
-          idx -> decodedPageTry.getOrElse(deserializeFallback(state))
+          Try(deserializePage(stateStr.substring(separatorIndex + 1))).toOption.map(idx -> _)
         }
       case _ =>
         None
@@ -72,9 +72,13 @@ object HistoryCodec {
 
   /** History State can be any serializable JS value. Could be a string, a plain object, etc.
     * Waypoint itself uses a "`index|data`" string, where `data` is the result of `serializePage`.
+    *
+    * Built when a non-null history state can not be decoded into a page. The router reports it via
+    * Airstream's unhandled errors — a monitoring signal — while recovering from the URL; it is
+    * never thrown as control flow.
     */
-  private val throwOnInvalidState = (state: Any) => {
+  def invalidStateException(state: Any): WaypointException = {
     // @TODO `null` is needed to work around https://github.com/lampepfl/dotty/issues/11943, drop it later
-    throw new WaypointException("Unable to deserialize history state: " + JSON.stringify(state.asInstanceOf[js.Any], null))
+    new WaypointException("Unable to deserialize history state: " + JSON.stringify(state.asInstanceOf[js.Any], null))
   }
 }

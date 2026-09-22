@@ -1,5 +1,6 @@
 package com.raquo.waypoint
 
+import com.raquo.airstream.core.AirstreamError
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.{AppRouterFixture, HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
@@ -7,6 +8,7 @@ import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
 import org.scalatest.funspec.AsyncFunSpec
 
+import scala.collection.mutable
 import scala.concurrent.ExecutionContext
 
 /** Tests of browser-initiated navigation — the browser's own Back / Forward, and hash changes —
@@ -682,6 +684,53 @@ with AppRouterFixture {
             }
           }
         }
+    }
+  }
+
+  it("recovers from an undecodable history state by routing from the URL, reports it, and re-stamps the entry") {
+
+    // A same-document history entry holds non-null state the codec can't decode (here a bare
+    // string with no `index|` prefix). On popState onto it, the URL is authoritative, so the
+    // router recovers the page from the URL rather than throwing, reports the decode failure via
+    // Airstream unhandled errors, and re-stamps the entry so a later back / forward decodes it.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    // An entry with undecodable state at a URL that matches a route, with the app's own entry
+    // pushed on top of it (makeRouter pushes `/app/library/700`), leaving it one Back away.
+    dom.window.history.pushState("undecodable-state-without-index", "", "/hello/login")
+
+    val router = makeRouter(preventNavigation = _ => EventStream.fromValue(false)) // allow everything
+    expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          // Landed on the undecodable entry: the page is recovered from the URL, not the state,
+          // and expectCurrent also confirms the entry was re-stamped as `1|LoginPage`.
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+
+          withClue("the decode failure must be reported exactly once, and not swallowed: ") {
+            unhandledErrors.map(_.getMessage) should have size 1
+          }
+          unhandledErrors.head.getMessage should include ("Unable to deserialize history state")
+
+          withClue("an allowed recovery must not move the browser: ") {
+            spy.moves shouldBe Nil
+          }
+
+          // Not wedged: an ordinary navigation still works, building on the recovered index.
+          router.pushState(SignupPage)
+          expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+        }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
     }
   }
 }
