@@ -10,7 +10,7 @@ object Versions {
 
   //val Airstream = "18.0.0-M5"
 
-  val UrlDsl = "0.7.1-SNAPSHOT"
+  val UrlDsl = "0.7.0"
 
   val ScalaJsDom = "2.8.1"
 
