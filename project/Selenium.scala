@@ -126,7 +126,11 @@ object Selenium {
           // `location.hash = ...` becomes a no-op that fires no popstate, timing the test out. This
           // throttle is a real page-hang mitigation, irrelevant to a test harness driving one page,
           // so we turn it off here (test-only; never shipped to users).
-          "--disable-ipc-flooding-protection"
+          "--disable-ipc-flooding-protection",
+          // On macOS, Chrome clones its app bundle into a temp dir on launch (code-sign validation),
+          // which is slow and leaves orphaned clones behind. Disable it for the test harness.
+          // https://issues.chromium.org/issues/534027924
+          "--disable-features=MacAppCodeSignClone"
         )
       )
       liveDrivers.add(driver)
