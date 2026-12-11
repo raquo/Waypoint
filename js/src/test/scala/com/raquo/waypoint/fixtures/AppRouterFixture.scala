@@ -15,6 +15,7 @@ import upickle.default._
   *
   * The entire test suite runs in a single browser page, and therefore shares a single session
   * history, so this fixture is built around keeping tests independent in spite of that.
+  * Specs that need a known history to start from extend [[FreshHistorySpec]].
   */
 trait AppRouterFixture
 extends Matchers
@@ -61,7 +62,8 @@ with PerTestOwner { this: Suite =>
   protected def makeRouter(
     preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean] = _ => EventStream.fromValue(false),
     routeFallback: String => AppPage = url => throw new Exception(s"Test router has no route for URL: $url"),
-    initialRelativeUrl: String = "/app/library/700"
+    initialRelativeUrl: String = "/app/library/700",
+    owner: Owner = testOwner
   ): Router[AppPage] = {
     // Establish a known starting URL. `pushState` also drops any forward entries left over from
     // a previous test, so every test starts at the end of the session history, where
@@ -70,6 +72,51 @@ with PerTestOwner { this: Suite =>
     // matches a route, and leaves it unstamped if it does not.
     dom.window.history.pushState(null, "", initialRelativeUrl)
 
+    routerOnCurrentEntry(preventNavigation, routeFallback, owner)
+  }
+
+  /** Simulates a page reload: creates a router on the current history entry, without pushing a
+    * new entry first like [[makeRouter]] does. So, the new router starts on an entry that already
+    * has our state, as it does after a real reload.
+    *
+    * Note: You must kill the previous router's owner first,
+    * otherwise both routers will handle popstate events.
+    *
+    * We can't do a real reload in tests: the test runner itself runs in this page, and a reload
+    * would kill it mid-run. So this is a mock, and it only covers part of what a reload does.
+    *
+    * What it gets right, because it uses the real browser history:
+    *  - The current entry keeps its URL and `history.state`, and so do the entries around it.
+    *    Browsers keep both across a reload.
+    *  - The new router reads them on start, as the app's router would on page load.
+    *  - The old router stops handling popstate events (once its owner is killed), as if its page
+    *    was gone.
+    *
+    * What it does not test:
+    *  - That after a real reload, Back / Forward to the entries the old page pushed fire popstate
+    *    in the reloaded page, instead of loading a new page. Waypoint's index handling depends on
+    *    this. It was checked by hand in Chromium only, not in Firefox or Safari.
+    *  - A fresh JS environment. Everything global survives here: `document.title`, window event
+    *    listeners, Airstream error callbacks, the test's history spies. `Router` keeps no global
+    *    state, so a new `Router` instance is a fresh start for Waypoint itself.
+    *  - What the old page does as it unloads (`beforeunload`, `pagehide`). E.g. a real reload
+    *    while a browser navigation waits for the guard loads the entry the browser is on, and the
+    *    pending navigation is lost. Killing the old owner only approximates that.
+    *  - Anything the server does on reload, e.g. redirecting to another URL.
+    */
+  protected def reloadRouter(
+    preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean] = _ => EventStream.fromValue(false),
+    routeFallback: String => AppPage = url => throw new Exception(s"Test router has no route for URL: $url"),
+    owner: Owner = testOwner
+  ): Router[AppPage] = {
+    routerOnCurrentEntry(preventNavigation, routeFallback, owner)
+  }
+
+  private def routerOnCurrentEntry(
+    preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean],
+    routeFallback: String => AppPage,
+    owner: Owner
+  ): Router[AppPage] = {
     val codec = new HistoryCodec[AppPage](
       serializePage = serializePage,
       deserializePage = pageStr => read[AppPage](pageStr),
@@ -81,7 +128,7 @@ with PerTestOwner { this: Suite =>
       getPageTitle = _.toString,
       routeFallback = routeFallback,
       preventNavigation = preventNavigation,
-      owner = testOwner
+      owner = owner
     )
   }
 

@@ -141,16 +141,22 @@ class Router[BasePage](
       // and this is then the only way to recognize it again.
       committedRelativeUrl = Utils.makeRelativeUrl(origin, initialUrl)
 
+      // If the page was reloaded, or the user came back to it from another site, the current
+      // history entry already has an index that we saved earlier. Keep it: the entries around
+      // it have indexes relative to it, and Back / Forward to them will fire popState.
+      // Otherwise, this is a new entry, and we start counting from 0.
+      val initialIndex = codec.decodeIndex(dom.window.history.state).getOrElse(0)
+      committedIndex = initialIndex
+      browserIndex = initialIndex
+
       maybeInitialRoutePage.foreach { page =>
         // #Note
         //  - `handlePopState` relies on us replacing the URL on page load as this sets a non-null state
         //  - We deliberately use `forceUrl` to prevent overwriting the URL with the canonical URL for the page
         //    because the original URL might have query params that the matching page does not track
-        committedIndex = 0
-        browserIndex = 0
         val pageTitle = getPageTitle(page)
         dom.window.history.replaceState(
-          statedata = codec.encodeState(committedIndex, page),
+          statedata = codec.encodeState(initialIndex, page),
           title = pageTitle,
           url = committedRelativeUrl
         )

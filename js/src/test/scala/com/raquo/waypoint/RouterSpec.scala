@@ -3,22 +3,25 @@ package com.raquo.waypoint
 import com.raquo.airstream.core.AirstreamError
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.AppPage._
-import com.raquo.waypoint.fixtures.{AppPage, AppRouterFixture, HistoryProbe, UnitSpec}
+import com.raquo.waypoint.fixtures.{AppPage, FreshHistorySpec, HistoryProbe}
+
+import org.scalajs.dom
 
 import scala.collection.mutable
 
 /** Tests of router-initiated navigation (`pushState` / `replaceState`), and of the
   * `preventNavigation` guard as it applies to them.
   *
-  * These run against the real History API of a real browser (see `jsEnv` in build.sbt). They can
-  * stay synchronous because a router-initiated navigation is applied synchronously, as long as
-  * the guard resolves synchronously too.
+  * These run against the real History API of a real browser (see `jsEnv` in build.sbt). The test
+  * bodies are synchronous, because a router-initiated navigation is applied synchronously, as long
+  * as the guard resolves synchronously too. The spec is only async so that every test can start
+  * from the same browser history, see [[FreshHistorySpec]].
   *
   * Browser-initiated navigation (Back / Forward / hash changes) is inherently asynchronous — the
   * browser delivers the `popstate` event on a later task — and is covered by
-  * [[BrowserNavigationSpec]].
+  * [[browser.BrowserNavigationSpec]] and its subclasses.
   */
-class RouterSpec extends UnitSpec with AppRouterFixture {
+class RouterSpec extends FreshHistorySpec {
 
   it("pushState and replaceState update the page, the URL, and the stamped history entry") {
 
@@ -332,5 +335,34 @@ class RouterSpec extends UnitSpec with AppRouterFixture {
     withClue("an answered navigation's guard must be torn down as well: ") {
       stops shouldBe 2
     }
+  }
+
+  // -- Initial load on an entry that already has state (e.g. after a reload)
+
+  it("on load, keeps the index already saved in the current entry") {
+    dom.window.history.pushState(s"5|${serializePage(LoginPage)}", "", "/hello/login")
+    val router = reloadRouter()
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 5)
+
+    router.pushState(SignupPage)
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
+  }
+
+  it("on load, keeps the index of an entry whose page no longer decodes, and routes from the URL") {
+    dom.window.history.pushState("5|{not a page", "", "/hello/login")
+    val router = reloadRouter()
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 5)
+    router.pushState(SignupPage)
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
+  }
+
+  it("on load, starts from 0 on an entry with state that is not ours, and saves its own state") {
+    dom.window.history.pushState("someone-else's-state", "", "/hello/login")
+    val first = reloadRouter(owner = newOwner())
+    expectCurrent(first, LoginPage, "/hello/login", navigationIndex = 0)
+
+    dom.window.history.pushState(scala.scalajs.js.Dynamic.literal(foo = 1), "", "/signup/test")
+    val second = reloadRouter(owner = newOwner())
+    expectCurrent(second, SignupPage, "/signup/test", navigationIndex = 0)
   }
 }
