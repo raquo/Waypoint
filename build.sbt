@@ -1,6 +1,6 @@
 import sbtcrossproject.CrossPlugin.autoImport.crossProject
 
-ThisBuild / buildKitDownloads := Seq(
+ThisBuild / wingnutsDownloads := Seq(
   _.fromGithubTag(
     repo = "raquo/scalafmt-config",
     filePath = ".scalafmt.shared.conf",
@@ -9,9 +9,9 @@ ThisBuild / buildKitDownloads := Seq(
 )
 
 // Auto-increment version for local development
-ThisBuild / version := buildKitDynVer.version.value
+ThisBuild / version := wingnutsDynVer.version.value
 
-ThisBuild / dynver := buildKitDynVer.dynver.value
+ThisBuild / dynver := wingnutsDynVer.dynver.value
 
 // -- Projects
 
@@ -97,7 +97,7 @@ val noPublish = Seq(
 
 // https://github.com/JetBrains/sbt-ide-settings
 SettingKey[Seq[File]]("ide-excluded-directories").withRank(KeyRanks.Invisible) := Seq(
-  ".buildkit", ".idea", ".metals", ".bloop", ".bsp", "target", "node_modules"
+  ".claude", ".wingnuts", ".idea", ".metals", ".bloop", ".bsp", "target", "node_modules"
 ).map(file)
 
 // Note: This project is a regression guard for the tuplez artifact conflict in
