@@ -91,11 +91,10 @@ class HistoryCodec[BasePage](
     s"$navigationIndex|"
   }
 
-  /** (rawHistoryApiState -> Option(navigationIndex)
+  /** Reads only our index from a History API state, never the page.
     *
-    * Reads only the index, never the page. Lets the router recognize the entry an undo
-    * lands on, without running the app's deserialization — which must not throw here, as
-    * the default [[HistoryCodec.throwOnInvalidState]] fallback otherwise would.
+    * Unlike [[decodeState]], this does not call [[deserializePage]], so it's cheap,
+    * and there are no errors to report. Returns `None` if the state has no `index|` prefix.
     */
   def decodeIndex(state: Any): Option[Int] = {
     (state: Any) match {

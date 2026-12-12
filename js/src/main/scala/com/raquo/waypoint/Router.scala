@@ -429,10 +429,10 @@ class Router[BasePage](
       kind = if (replace) NavigationKind.Replace else NavigationKind.Push,
       relativeUrl = relativeUrlForPage(page),
       pageTitleOpt = pageTitleOpt(page),
-      // #Note Built on where the *browser* is, not where the app is. Normally the same entry;
-      //  not when this navigation supersedes a still-pending browser navigation: `pushState`
-      //  appends after the entry the browser stands on, so that entry is what the new one
-      //  follows, and what its index must follow too.
+      // We count from the entry the browser is on, not the one the app is on. Usually that's
+      // the same entry. It's not when the user went Back / Forward, and `preventNavigation`
+      // has not answered about that yet: the browser has already moved, and `pushState` adds
+      // the new entry after the one the browser is on.
       destinationIndex = if (replace) browserIndex else browserIndex + 1
     )
   }
@@ -571,9 +571,8 @@ class Router[BasePage](
     val pending = new PendingNavigation(request)
     pendingNavigationOpt = Some(pending)
 
-    // #Note: [[committedIndex]] stays put until this navigation commits, even for a browser
-    //  navigation that already moved the browser. It is what we undo back to if the guard says
-    //  no, so it must not follow the browser around in the meantime.
+    // #Note `committedIndex` stays the same until this navigation completes, even if the browser already moved.
+    //  If `preventNavigation` blocks this navigation, we take the browser back to `committedIndex`.
 
     val nav = NavigationEvent[BasePage](
       fromPage = currentPageSignal.now(),
@@ -622,11 +621,10 @@ class Router[BasePage](
   }
 
   private def resolveNavigation(pending: PendingNavigation[BasePage], prevent: Boolean): Unit = {
-    // #Note The `isResolved` check upholds an invariant, not a known path: `take(1)` already
-    //  limits a guard to one answer, and killing a superseded navigation's subscription stops
-    //  its stream delivering one at all, even mid-propagation (Airstream defers the removal, but
-    //  on a stream no longer feeding anything). It is here so "a navigation is acted on at most
-    //  once" does not depend on both of those holding.
+    // We don't expect this check to ever be false: `take(1)` lets `preventNavigation` answer
+    // only once, and when a newer navigation replaces this one, we unsubscribe from the old
+    // answer stream. The check is a safety net, so that we never act on one navigation twice,
+    // even if one of those two things stops working.
     if (!pending.isResolved) {
       pending.resolve()
       if (pendingNavigationOpt.contains(pending)) {

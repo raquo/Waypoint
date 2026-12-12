@@ -102,6 +102,8 @@ class RouterSpec extends FreshHistorySpec {
     val unhandledErrors = mutable.Buffer[Throwable]()
     val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
 
+    val titleBefore = dom.document.title
+
     AirstreamError.registerUnhandledErrorCallback(errorCallback)
     AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
     try {
@@ -132,6 +134,7 @@ class RouterSpec extends FreshHistorySpec {
       dom.document.title shouldBe "SignupPage"
       unhandledErrors should have size 3
     } finally {
+      dom.document.title = titleBefore
       AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
       AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
     }
