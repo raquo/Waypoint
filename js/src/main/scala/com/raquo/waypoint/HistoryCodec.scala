@@ -43,9 +43,11 @@ class HistoryCodec[BasePage](
     *  - `maybePage`:
     *    - `None` if the state has no page: it is null, or we saved only the index
     *      (see [[encodeIndexOnly]]).
-    *    - `Some(Success(page))` if [[deserializePage]] decoded the page.
+    *    - `Some(Success(page))` if [[deserializePage]] decoded the page. A string without our
+    *      `index|` prefix is decoded as a whole, for migration compatibility with Waypoint v9
+    *      and older, which saved just the page, without the index.
     *    - `Some(Failure(error))` if it could not: [[deserializePage]] threw, or the state is not
-    *      ours. The error is a [[HistoryCodec.invalidStateException]].
+    *      a string. The error is a [[HistoryCodec.invalidStateException]].
     */
   def decodeState(state: Any): (Option[Int], Option[Try[BasePage]]) = {
     (state: Any) match {
@@ -61,7 +63,12 @@ class HistoryCodec[BasePage](
               (Some(index), Some(deserializeState(state, pageStr)))
             }
           case None =>
-            (None, Some(Failure(HistoryCodec.invalidStateException(state))))
+            // The string has no `index|` prefix. Waypoint v9 and older saved just the
+            // serialized page like this, so we pass the whole string to `deserializePage`
+            // to try and parse it without the index.
+            // The string might also come from other code that calls `history.pushState`.
+            // Then `deserializePage` will most likely throw, and we return that error.
+            (None, Some(deserializeState(state, stateStr)))
         }
       case _ =>
         (None, Some(Failure(HistoryCodec.invalidStateException(state))))

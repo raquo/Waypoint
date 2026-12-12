@@ -524,7 +524,8 @@ class Router[BasePage](
           // https://stackoverflow.com/a/33169145/2601788
           //
           // If the state is not null, this is Back / Forward to an existing entry that someone
-          // else saved, e.g. Waypoint v9 or older, or other code calling `pushState`. We don't
+          // else saved, e.g. Waypoint v9 or older, or other code calling `pushState`. (For a v9
+          // entry, we still get the page from its state, see `decodeState`.) We don't
           // know in which direction or how far, because the entry has no index of ours. So we
           // treat it like a hash change: a new entry right after the current one. If the user
           // went Back, that's wrong.

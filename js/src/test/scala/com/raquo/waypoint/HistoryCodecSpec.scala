@@ -40,18 +40,31 @@ class HistoryCodecSpec extends UnitSpec {
     }
   }
 
-  it("gives an error for state that is not ours") {
-    List[Any]("not ours", js.Dynamic.literal(foo = 1)).foreach { state =>
-      val (maybeIndex, maybePage) = codec.decodeState(state)
-      maybeIndex shouldBe None
-      maybePage match {
-        case Some(Failure(err: WaypointException)) =>
-          err.getMessage should startWith("[Waypoint] Unable to deserialize history state")
-        case other =>
-          fail(s"Expected an invalid state error for $state, got: $other")
-      }
+  it("decodes a string without our index prefix as a whole page, as saved by Waypoint v9") {
+    codec.decodeState("hello") shouldBe ((None, Some(Success("hello"))))
+  }
+
+  it("gives an error, with its cause, for a string without our index prefix that fails to decode") {
+    val (maybeIndex, maybePage) = codec.decodeState("bad")
+    maybeIndex shouldBe None
+    maybePage match {
+      case Some(Failure(err: WaypointException)) =>
+        err.getMessage should startWith("[Waypoint] Unable to deserialize history state")
+        err.getCause shouldBe pageError
+      case other =>
+        fail(s"Expected an invalid state error, got: $other")
     }
-    succeed
+  }
+
+  it("gives an error for state that is not a string") {
+    val (maybeIndex, maybePage) = codec.decodeState(js.Dynamic.literal(foo = 1))
+    maybeIndex shouldBe None
+    maybePage match {
+      case Some(Failure(err: WaypointException)) =>
+        err.getMessage should startWith("[Waypoint] Unable to deserialize history state")
+      case other =>
+        fail(s"Expected an invalid state error, got: $other")
+    }
   }
 
   it("gives neither index nor page for null state") {

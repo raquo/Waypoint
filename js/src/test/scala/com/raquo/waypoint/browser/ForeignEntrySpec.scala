@@ -231,6 +231,46 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("gets the page from an entry saved by Waypoint v9, without an error, keeping data that isn't in the URL") {
+
+    // Waypoint v9 saved just the serialized page, without our index. E.g. the user had the old
+    // version of the app open, then reloaded the page after a deploy, then went Back.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    var kinds = List.empty[NavigationKind]
+    val router = makeRouter(preventNavigation = { ev =>
+      kinds = kinds :+ ev.kind
+      EventStream.fromValue(false) // allow everything
+    })
+
+    // `scrollPosition` is not in the URL, only in the history state.
+    val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
+    router.pushState(notePage) // index 1
+    dom.window.history.replaceState(serializePage(notePage), "", "/app/library/1/note/2") // v9 format
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        withClue("without our index, we can't tell this is a Back, so we treat it like a hash change: ") {
+          kinds shouldBe List(NavigationKind.Push, NavigationKind.Push, NavigationKind.HashChange)
+        }
+        // The page comes from the state, with its `scrollPosition`. The entry now has our index
+        // (the guessed one) and the page in the current format.
+        expectCurrent(router, notePage, "/app/library/1/note/2", navigationIndex = 3)
+        unhandledErrors shouldBe empty
+        spy.moves shouldBe Nil
+      }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
+    }
+  }
+
   it("completes a Back even if the page fails to encode, reports the error, and leaves the entry as it was") {
 
     // The browser has already moved, so the router must still show the page and update its index.
