@@ -486,56 +486,63 @@ class Router[BasePage](
       )
     }
 
-    // For entries whose state does not give us a page.
+    // For entries whose state does not give us a page. Note: `routeFallback` can throw.
     def pageFromUrl(): BasePage =
       pageForAbsoluteUrl(currentUrl)
         .getOrElse(routeFallback(currentUrl))
 
-    if (ev.state == null) {
-      // Respond to hashChange events here.
-      // - hashChange events trigger popState events, like navigation
-      // - Unfortunately we can't easily tell which events are coming from hashChange except that ev.state is null
-      // - However, when navigating back to the original, initialUrl, ev.state would also normally be null,
-      //   but that's not a problem for us because we replaceState on page load, and that replaces the original
-      //   history record with one that does have ev.state
-      // - So end result is that we can tell that this here is a hashChange event just by looking at ev.state == null
-      // https://stackoverflow.com/a/33169145/2601788
-      submitBrowserNavigation(
+    val requestTry = Try {
+      if (ev.state == null) {
+        // Respond to hashChange events here.
+        // - hashChange events trigger popState events, like navigation
+        // - Unfortunately we can't easily tell which events are coming from hashChange except that ev.state is null
+        // - However, when navigating back to the original, initialUrl, ev.state would also normally be null,
+        //   but that's not a problem for us because we replaceState on page load, and that replaces the original
+        //   history record with one that does have ev.state
+        // - So end result is that we can tell that this here is a hashChange event just by looking at ev.state == null
+        // https://stackoverflow.com/a/33169145/2601788
         appendHashChange(pageFromUrl())
-      )
-    } else {
-      codec.decodeState(ev.state) match {
-        case Some((destinationIndex, destinationPage)) =>
-          submitBrowserNavigation(
+      } else {
+        codec.decodeState(ev.state) match {
+          case Some((destinationIndex, destinationPage)) =>
             traverseHistory(destinationPage, destinationIndex)
-          )
-        case None =>
-          // The state is not null, but we can't decode a page from it.
-          AirstreamError.sendUnhandledError(
-            HistoryCodec.invalidStateException(ev.state)
-          )
-          val destinationPage =
-            pageFromUrl()
-          codec.decodeIndex(ev.state) match {
-            case Some(destinationIndex) =>
-              // Our index is there, but the page won't decode, e.g. because a new version
-              // of the app changed how pages are serialized. This is still a normal
-              // back / forward. When committed, we save the page again (see
-              // `commitNavigation`), so that this error does not repeat next time.
-              submitBrowserNavigation(
+          case None =>
+            // The state is not null, but we can't decode a page from it.
+            AirstreamError.sendUnhandledError(
+              HistoryCodec.invalidStateException(ev.state)
+            )
+            val destinationPage =
+              pageFromUrl()
+            codec.decodeIndex(ev.state) match {
+              case Some(destinationIndex) =>
+                // Our index is there, but the page won't decode, e.g. because a new version
+                // of the app changed how pages are serialized. This is still a normal
+                // back / forward. When committed, we save the page again (see
+                // `commitNavigation`), so that this error does not repeat next time.
                 traverseHistory(destinationPage, destinationIndex)
-              )
-            case None =>
-              // Not our state, e.g. an entry saved by Waypoint v9 or older, or by other code
-              // calling `pushState`. Since the state is not null, this is not a hash change,
-              // but Back / Forward to an existing entry. We don't know in which direction or how
-              // far, because the entry has no index of ours. So we treat it like a hash change:
-              // a new entry right after the current one. If the user went Back, that's wrong.
-              submitBrowserNavigation(
+              case None =>
+                // Not our state, e.g. an entry saved by Waypoint v9 or older, or by other code
+                // calling `pushState`. Since the state is not null, this is not a hash change,
+                // but Back / Forward to an existing entry. We don't know in which direction or how
+                // far, because the entry has no index of ours. So we treat it like a hash change:
+                // a new entry right after the current one. If the user went Back, that's wrong.
                 appendHashChange(destinationPage)
-              )
-          }
+            }
+        }
       }
+    }
+
+    requestTry match {
+      case Success(request) =>
+        submitBrowserNavigation(request)
+      case Failure(err) =>
+        // We have no page for this entry (e.g. `routeFallback` threw), so the app stays on
+        // its current page. But the browser did move, so we still update `browserIndex`.
+        // If a navigation is still waiting for its guard, we cancel it, as we would for any
+        // new navigation. It must not commit after the user has already moved elsewhere.
+        AirstreamError.sendUnhandledError(err)
+        pendingNavigationOpt.foreach(supersede)
+        browserIndex = codec.decodeIndex(ev.state).getOrElse(browserOriginIndex + 1)
     }
   }
 

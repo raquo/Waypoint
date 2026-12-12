@@ -294,4 +294,53 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
       res
     }
   }
+
+  it("keeps track of where the browser is when it can't route the entry the browser moved to") {
+
+    // If we can't get a page for the entry (`routeFallback` throws), the app stays on its page,
+    // but the router must still know where the browser is, so that the next push gets the
+    // right index.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    val router = makeRouter() // the default routeFallback throws
+    router.pushState(LoginPage) // index 1
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .flatMap { _ =>
+          // Make the page in the index 1 entry undecodable, and its URL unroutable.
+          dom.window.history.replaceState("1|{not a page", "", "/nope/not-a-route")
+          HistoryProbe.afterPopStates(1) { spy.browserBack() }
+        }
+        .flatMap { _ =>
+          expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+          unhandledErrors.clear()
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }
+        }
+        .map { _ =>
+          withClue("both failures must be reported (undecodable page, no route): ") {
+            unhandledErrors should have size 2
+          }
+          // The app could not follow, so it stays where it was.
+          router.currentPageSignal.now() shouldBe LibraryPage(700)
+          dom.window.location.href shouldBe (origin + "/nope/not-a-route")
+
+          router.pushState(TextPage("after"))
+          withClue("the push follows the entry the browser is on (index 1): ") {
+            expectCurrent(router, TextPage("after"), "/app/test/after", navigationIndex = 2)
+          }
+          spy.moves shouldBe Nil
+        }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
+    }
+  }
 }
