@@ -9,31 +9,26 @@ import org.scalajs.dom
 
 import scala.collection.mutable
 
-/** Entries without valid state of ours: hash change entries that the browser creates, the
-  * initial entry when its URL matched no route (the router saves no state there), and entries
-  * whose state we can't decode.
+/** Entries without valid state of ours: hash change entries that the browser creates, entries
+  * whose state other code replaced, and entries whose state we can't decode.
   *
   * See [[BrowserNavigationSpec]] for how these tests work.
   */
 class ForeignEntrySpec extends BrowserNavigationSpec {
 
-  it("recognizes its own undo even when it lands on an entry it never stamped") {
+  it("recognizes its own undo even when it lands on an entry without our index") {
 
-    // The router only stamps the initial entry when the initial URL matches a route, so after a
-    // fallback there is no index on it to match an undo against — only the URL. Without that
-    // match the router would read its own undo as a fresh hash change, prevent that too, and
-    // bounce backwards until it fell out of the document.
+    // If other code replaced the state of the entry the app is on, there is no index on it to
+    // match an undo against — only the URL. Without that match the router would read its own
+    // undo as a fresh hash change, prevent that too, and bounce backwards until it fell out
+    // of the document.
     var prevent = false
     val router = makeRouter(
-      preventNavigation = _ => EventStream.fromValue(prevent),
-      routeFallback = _ => HomePage,
-      initialRelativeUrl = "/nope/not-a-route"
+      preventNavigation = _ => EventStream.fromValue(prevent)
     )
 
-    router.currentPageSignal.now() shouldBe HomePage
-    withClue("this test is pointless unless the initial entry really is unstamped: ") {
-      HistoryProbe.rawState shouldBe None
-    }
+    router.currentPageSignal.now() shouldBe LibraryPage(700)
+    dom.window.history.replaceState(null, "", "/app/library/700")
 
     HistorySpy.useAsync { spy =>
       prevent = true
@@ -41,8 +36,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .afterPopStates(2) { dom.window.location.hash = "#section" }
         .map { _ =>
           spy.moves shouldBe List(-1)
-          dom.window.location.href shouldBe (origin + "/nope/not-a-route")
-          router.currentPageSignal.now() shouldBe HomePage
+          dom.window.location.href shouldBe (origin + "/app/library/700")
+          router.currentPageSignal.now() shouldBe LibraryPage(700)
         }
     }
   }
@@ -381,6 +376,54 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
       AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
       AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
       res
+    }
+  }
+
+  it("saves the fallback page into its history entry, so going Back to it is a Back") {
+
+    // If we did not save our state in the fallback page's entry, going Back to it would look
+    // like a new hash change entry, i.e. a step forward.
+    var prevent = false
+    var kinds = List.empty[NavigationKind]
+    val router = makeRouter(
+      preventNavigation = { ev =>
+        kinds = kinds :+ ev.kind
+        EventStream.fromValue(prevent)
+      },
+      routeFallback = _ => HomePage,
+      initialRelativeUrl = "/nope/not-a-route"
+    )
+
+    expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
+
+    router.pushState(LoginPage) // index 1
+
+    HistorySpy.useAsync { spy =>
+      prevent = true
+      HistoryProbe
+        .afterPopStates(2) { spy.browserBack() }
+        .map { _ =>
+          kinds.lastOption shouldBe Some(NavigationKind.Back)
+          withClue("a prevented Back must be undone by going one entry forward: ") {
+            spy.moves shouldBe List(1)
+          }
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+        }
+        .flatMap { _ =>
+          prevent = false
+          spy.reset()
+          HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+            kinds.lastOption shouldBe Some(NavigationKind.Back)
+            expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
+          }
+        }
+        .flatMap { _ =>
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
+            kinds.lastOption shouldBe Some(NavigationKind.Forward)
+            expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+            spy.moves shouldBe Nil
+          }
+        }
     }
   }
 }

@@ -180,6 +180,34 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("on initial load on a URL that matches no route, saves only the index if the fallback page fails to encode") {
+    withErrors { errors =>
+      var kinds = List.empty[NavigationKind]
+      val router = makeRouter(
+        preventNavigation = { ev =>
+          kinds = kinds :+ ev.kind
+          EventStream.fromValue(false) // allow everything
+        },
+        routeFallback = _ => HomePage,
+        initialRelativeUrl = "/nope/not-a-route",
+        codecSerializePage = failingSerializer(HomePage)
+      )
+
+      expectIndexOnly(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
+      errors shouldBe List("Test codec failed to encode HomePage")
+
+      router.pushState(LoginPage) // index 1
+
+      HistorySpy.useAsync { spy =>
+        HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+          kinds.lastOption shouldBe Some(NavigationKind.Back)
+          expectIndexOnly(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
+          spy.moves shouldBe Nil
+        }
+      }
+    }
+  }
+
   it("saves only the index, without an error, if serializePage returns an empty string") {
     withErrors { errors =>
       var kinds = List.empty[NavigationKind]

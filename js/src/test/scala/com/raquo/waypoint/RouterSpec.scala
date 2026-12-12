@@ -398,6 +398,30 @@ class RouterSpec extends FreshHistorySpec {
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
   }
 
+  it("on load on a URL that matches no route, saves the fallback page, and sets its title") {
+    val titleBefore = dom.document.title
+    try {
+      dom.document.title = "Before"
+      val router = makeRouter(
+        routeFallback = _ => HomePage,
+        initialRelativeUrl = "/nope/not-a-route"
+      )
+      expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
+      dom.document.title shouldBe "HomePage"
+    } finally {
+      dom.document.title = titleBefore
+    }
+  }
+
+  it("on load, keeps the index of a fallback page's entry") {
+    dom.window.history.pushState(s"5|${serializePage(HomePage)}", "", "/nope/not-a-route")
+    val router = reloadRouter(routeFallback = _ => HomePage)
+    expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 5)
+
+    router.pushState(SignupPage)
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
+  }
+
   it("on load, starts from 0 on an entry with state that is not ours, and saves its own state") {
     dom.window.history.pushState("someone-else's-state", "", "/hello/login")
     val first = reloadRouter(owner = newOwner())

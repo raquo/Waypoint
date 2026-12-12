@@ -98,8 +98,9 @@ class Router[BasePage](
   private var pendingUndoOpt: Option[UndoExpectation] = None
 
   /** Relative URL of the entry [[committedIndex]] refers to. Only needed to recognize an undo that
-    * lands on an entry carrying no state of ours — which happens when the app started on a URL
-    * that matched no route, so we never stamped the initial entry.
+    * lands on an entry without our index. The router saves its index into every entry it shows a
+    * page for, so this only happens if other code replaced that entry's state, or if the initial
+    * URL matched no route and `routeFallback` threw.
     */
   private var committedRelativeUrl: String = ""
 
@@ -134,8 +135,7 @@ class Router[BasePage](
 
       val maybeInitialRoutePage = pageForAbsoluteUrl(initialUrl)
 
-      // Where we start out, matched or not: an unmatched initial URL leaves the entry unstamped,
-      // and this is then the only way to recognize it again.
+      // Needed even if the URL matches no route, see `committedRelativeUrl` docs.
       committedRelativeUrl = Utils.makeRelativeUrl(origin, initialUrl)
 
       // If the page was reloaded, or the user came back to it from another site, the current
@@ -146,11 +146,16 @@ class Router[BasePage](
       committedIndex = initialIndex
       browserIndex = initialIndex
 
-      maybeInitialRoutePage.foreach { page =>
-        // #Note
-        //  - `handlePopState` relies on us replacing the URL on page load as this sets a non-null state
-        //  - We deliberately use `forceUrl` to prevent overwriting the URL with the canonical URL for the page
-        //    because the original URL might have query params that the matching page does not track
+      // Note: routeFallback can throw
+      val initialPageTry = Try(maybeInitialRoutePage.getOrElse(routeFallback(initialUrl)))
+
+      initialPageTry.foreach { page =>
+        // Save our index and the page in this entry, whether the page matched a route or came
+        // from `routeFallback`. Otherwise the entry has no index of ours (e.g. its state is
+        // null), and when the user goes Back to it, it looks like a new hash change entry,
+        // i.e. a step forward.
+        // We keep the current URL, rather than the page's canonical URL, because the current
+        // URL might have query params that the page does not track.
         val maybePageTitle = pageTitleOpt(page)
         dom.window.history.replaceState(
           statedata = encodeStateOrIndexOnly(initialIndex, page),
@@ -160,8 +165,7 @@ class Router[BasePage](
         maybePageTitle.foreach(replacePageTitle)
       }
 
-      // Note: routeFallback can throw
-      Try(maybeInitialRoutePage.getOrElse(routeFallback(initialUrl)))
+      initialPageTry
     }
 
     EventStream

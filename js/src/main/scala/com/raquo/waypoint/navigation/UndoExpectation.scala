@@ -16,8 +16,9 @@ final class UndoExpectation(
         entryIndex == index
       case None =>
         // An entry with no state of ours has no index, so its URL is all we can match on.
-        // Happens when the app started on a URL matching no route (initial entry never
-        // stamped), and for entries the browser created itself for a hash change.
+        // The router saves its index into every entry it shows a page for, so this only
+        // happens if other code replaced that entry's state, or if the initial URL matched
+        // no route and `routeFallback` threw.
         entryRelativeUrl == relativeUrl
     }
   }
