@@ -134,4 +134,164 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
       res
     }
   }
+
+  it("treats going to an entry whose page no longer decodes as a Back, and saves the page again") {
+
+    // E.g. a new version of the app changed how pages are serialized. The old entries still have
+    // our index, so going to them is still a normal Back, but we get the page from the URL.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    var prevent = false
+    var kinds = List.empty[NavigationKind]
+    val router = makeRouter(preventNavigation = { ev =>
+      kinds = kinds :+ ev.kind
+      EventStream.fromValue(prevent)
+    })
+
+    router.pushState(LoginPage) // index 1
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .flatMap { _ =>
+          // Corrupt the page half of the index 1 entry, keeping its index.
+          dom.window.history.replaceState("1|{not a page", "", "/hello/login")
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }
+        }
+        .flatMap { _ =>
+          expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+          kinds = Nil
+          prevent = true
+          HistoryProbe.afterPopStates(2) { spy.browserBack() }.map { _ =>
+            kinds shouldBe List(NavigationKind.Back)
+            withClue("a prevented Back must be undone by going one entry forward: ") {
+              spy.moves shouldBe List(1)
+            }
+            expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+            unhandledErrors should have size 1
+          }
+        }
+        .flatMap { _ =>
+          prevent = false
+          spy.reset()
+          HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+            kinds shouldBe List(NavigationKind.Back, NavigationKind.Back)
+            // expectCurrent also checks that the page was saved into the entry again.
+            expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+            unhandledErrors should have size 2
+            spy.moves shouldBe Nil
+          }
+        }
+        .flatMap { _ =>
+          // The page was saved again, so going to this entry again causes no error.
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }
+            .flatMap(_ => HistoryProbe.afterPopStates(1) { spy.browserBack() })
+            .map { _ =>
+              expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+              unhandledErrors should have size 2
+            }
+        }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
+    }
+  }
+
+  it("saves the page into the entry in the current format on Back, keeping data that isn't in the URL") {
+
+    // E.g. an older version of the app saved the page in a format that the codec can still read.
+    // Going Back to that entry saves the page in the current format. Here the "old format" is the
+    // same JSON with extra spaces.
+    var kinds = List.empty[NavigationKind]
+    val router = makeRouter(preventNavigation = { ev =>
+      kinds = kinds :+ ev.kind
+      EventStream.fromValue(false) // allow everything
+    })
+
+    // `scrollPosition` is not in the URL, only in the history state.
+    val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
+    router.pushState(notePage) // index 1
+    val oldFormat = "1|" + serializePage(notePage).replace(",", " , ")
+    dom.window.history.replaceState(oldFormat, "", "/app/library/1/note/2")
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        kinds shouldBe List(NavigationKind.Push, NavigationKind.Push, NavigationKind.Back)
+        // expectCurrent checks that the entry now has the page in the current format.
+        expectCurrent(router, notePage, "/app/library/1/note/2", navigationIndex = 1)
+        spy.moves shouldBe Nil
+      }
+    }
+  }
+
+  it("completes a Back even if the page fails to encode, reports the error, and leaves the entry as it was") {
+
+    // The browser has already moved, so the router must still show the page and update its index.
+    // Only saving the page into the entry fails.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    var failEncoding = false
+    var kinds = List.empty[NavigationKind]
+    val router = makeRouter(
+      preventNavigation = { ev =>
+        kinds = kinds :+ ev.kind
+        EventStream.fromValue(false) // allow everything
+      },
+      codecSerializePage = page => {
+        if (failEncoding && page == LoginPage) {
+          throw new Exception("Test codec failed to encode LoginPage")
+        } else {
+          serializePage(page)
+        }
+      }
+    )
+
+    router.pushState(LoginPage) // index 1
+    // Save entry 1's page in an "old format" that still decodes (extra spaces), so that we can
+    // see whether the router wrote into this entry or not.
+    val oldState = "1| " + serializePage(LoginPage)
+    dom.window.history.replaceState(oldState, "", "/hello/login")
+    router.pushState(SignupPage) // index 2
+
+    failEncoding = true
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          router.currentPageSignal.now() shouldBe LoginPage
+          dom.window.location.href shouldBe (origin + "/hello/login")
+          withClue("the entry must keep its old state, since encoding failed: ") {
+            HistoryProbe.rawState shouldBe Some(oldState)
+          }
+          unhandledErrors.map(_.getMessage) shouldBe List("Test codec failed to encode LoginPage")
+          spy.moves shouldBe Nil
+        }
+        .flatMap { _ =>
+          // The router has the right index: Forward is still a Forward, and works normally.
+          failEncoding = false
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
+            kinds shouldBe List(NavigationKind.Push, NavigationKind.Push, NavigationKind.Back, NavigationKind.Forward)
+            expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+            unhandledErrors should have size 1
+            spy.moves shouldBe Nil
+          }
+        }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
+    }
+  }
 }

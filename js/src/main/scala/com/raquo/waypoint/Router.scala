@@ -451,6 +451,46 @@ class Router[BasePage](
     // this navigation arrives on top of another still waiting on the guard.
     val browserOriginIndex = browserIndex
 
+    // Back / forward to an entry that has our index. The index tells us the direction.
+    def traverseHistory(
+      destinationPage: BasePage,
+      destinationIndex: Int
+    ): NavigationRequest[BasePage] = {
+      val kind =
+        if (destinationIndex < originIndex) {
+          NavigationKind.Back
+        } else {
+          NavigationKind.Forward
+        }
+      new NavigationRequest[BasePage](
+        page = destinationPage,
+        kind = kind,
+        relativeUrl = relativeUrl,
+        pageTitle = getPageTitle(destinationPage),
+        destinationIndex = destinationIndex
+      )
+    }
+
+    // An entry without our index. We assume that it's a new entry that the browser just added
+    // after the current one, as it does for a hash change. When committed, we save the index
+    // in this entry.
+    def appendHashChange(
+      page: BasePage
+    ): NavigationRequest[BasePage] = {
+      new NavigationRequest[BasePage](
+        page = page,
+        kind = NavigationKind.HashChange,
+        relativeUrl = relativeUrl,
+        pageTitle = getPageTitle(page),
+        destinationIndex = browserOriginIndex + 1
+      )
+    }
+
+    // For entries whose state does not give us a page.
+    def pageFromUrl(): BasePage =
+      pageForAbsoluteUrl(currentUrl)
+        .getOrElse(routeFallback(currentUrl))
+
     if (ev.state == null) {
       // Respond to hashChange events here.
       // - hashChange events trigger popState events, like navigation
@@ -460,47 +500,41 @@ class Router[BasePage](
       //   history record with one that does have ev.state
       // - So end result is that we can tell that this here is a hashChange event just by looking at ev.state == null
       // https://stackoverflow.com/a/33169145/2601788
-      val page = pageForAbsoluteUrl(currentUrl).getOrElse(routeFallback(currentUrl))
-      submitBrowserNavigation(new NavigationRequest[BasePage](
-        page = page,
-        kind = NavigationKind.HashChange,
-        relativeUrl = relativeUrl,
-        pageTitle = getPageTitle(page),
-        destinationIndex = browserOriginIndex + 1
-      ))
+      submitBrowserNavigation(
+        appendHashChange(pageFromUrl())
+      )
     } else {
       codec.decodeState(ev.state) match {
-        case Some((destinationNavigationIndex, destinationPage)) =>
-          val kind =
-            if (destinationNavigationIndex < originIndex) {
-              NavigationKind.Back
-            } else {
-              NavigationKind.Forward
-            }
-          submitBrowserNavigation(new NavigationRequest[BasePage](
-            page = destinationPage,
-            kind = kind,
-            relativeUrl = relativeUrl,
-            pageTitle = getPageTitle(destinationPage),
-            destinationIndex = destinationNavigationIndex
-          ))
+        case Some((destinationIndex, destinationPage)) =>
+          submitBrowserNavigation(
+            traverseHistory(destinationPage, destinationIndex)
+          )
         case None =>
-          // A non-null history state we can't decode into a page. The URL is authoritative on
-          // popState, so we recover the page from it, as the null-state (hashChange) branch does.
+          // The state is not null, but we can't decode a page from it.
           AirstreamError.sendUnhandledError(
             HistoryCodec.invalidStateException(ev.state)
           )
-          val page = pageForAbsoluteUrl(currentUrl).getOrElse(routeFallback(currentUrl))
-          // No index survived to place the entry by, so we assume forward, as for a hash change.
-          // The commit then re-stamps this entry into `index|data` form, so a later back / forward
-          // onto it decodes normally.
-          submitBrowserNavigation(new NavigationRequest[BasePage](
-            page = page,
-            kind = NavigationKind.HashChange,
-            relativeUrl = relativeUrl,
-            pageTitle = getPageTitle(page),
-            destinationIndex = browserOriginIndex + 1
-          ))
+          val destinationPage =
+            pageFromUrl()
+          codec.decodeIndex(ev.state) match {
+            case Some(destinationIndex) =>
+              // Our index is there, but the page won't decode, e.g. because a new version
+              // of the app changed how pages are serialized. This is still a normal
+              // back / forward. When committed, we save the page again (see
+              // `commitNavigation`), so that this error does not repeat next time.
+              submitBrowserNavigation(
+                traverseHistory(destinationPage, destinationIndex)
+              )
+            case None =>
+              // Not our state, e.g. an entry saved by Waypoint v9 or older, or by other code
+              // calling `pushState`. Since the state is not null, this is not a hash change,
+              // but Back / Forward to an existing entry. We don't know in which direction or how
+              // far, because the entry has no index of ours. So we treat it like a hash change:
+              // a new entry right after the current one. If the user went Back, that's wrong.
+              submitBrowserNavigation(
+                appendHashChange(destinationPage)
+              )
+          }
       }
     }
   }
@@ -595,11 +629,23 @@ class Router[BasePage](
   }
 
   private def commitNavigation(pending: NavigationRequest[BasePage]): Unit = {
+    // Lazy, so that for Back / Forward, an encoding error is thrown inside the `Try` below.
     lazy val encodedState =
       codec.encodeState(pending.destinationIndex, pending.page)
+    setCommittedEntry(pending)
+
+    def replaceEntry(state: String): Unit = {
+      dom.window.history.replaceState(
+        statedata = state,
+        title = pending.pageTitle,
+        url = pending.relativeUrl
+      )
+    }
+
+    // Every kind of navigation saves the page into its history entry, so that the
+    // history always holds what the app showed, in the current format.
     pending.kind match {
       case NavigationKind.Push =>
-        setCommittedEntry(pending)
         dom.window.history.pushState(
           statedata = encodedState,
           title = pending.pageTitle,
@@ -607,26 +653,28 @@ class Router[BasePage](
         )
 
       case NavigationKind.Replace =>
-        setCommittedEntry(pending)
-        dom.window.history.replaceState(
-          statedata = encodedState,
-          title = pending.pageTitle,
-          url = pending.relativeUrl
-        )
+        replaceEntry(encodedState)
 
       case NavigationKind.HashChange =>
-        // Re-stamp the browser-created entry so that future back / forward to it can be detected
-        setCommittedEntry(pending)
-        dom.window.history.replaceState(
-          statedata = encodedState,
-          title = pending.pageTitle,
-          url = pending.relativeUrl
-        )
+        // The browser created this entry, with no state of ours. Without our index in it, we
+        // could not tell Back from Forward when the user returns to this entry.
+        replaceEntry(encodedState)
 
       case NavigationKind.Back | NavigationKind.Forward =>
-        // The browser already performed this navigation, so there is nothing to write; we just
-        // adopt the position it moved to as our own.
-        setCommittedEntry(pending)
+        // The browser already moved to this entry, and it already has our state. We still
+        // write it again:
+        // - If we could not decode the entry's page, this is required. Otherwise every visit
+        //   to this entry fails to decode again.
+        // - Otherwise, it's only for consistency: e.g. if the codec can still read an old
+        //   format, this saves the page in the current one. We could skip it then.
+        // The browser has already moved, so if the page fails to encode, we report it, but
+        // still finish the navigation.
+        Try(encodedState) match {
+          case Success(state) =>
+            replaceEntry(state)
+          case Failure(err) =>
+            AirstreamError.sendUnhandledError(err)
+        }
     }
 
     replacePageTitle(pending.pageTitle)
@@ -663,7 +711,6 @@ class Router[BasePage](
       dom.window.history.go(delta)
     }
   }
-
 
 }
 
