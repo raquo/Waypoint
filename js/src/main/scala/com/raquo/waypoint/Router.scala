@@ -153,7 +153,7 @@ class Router[BasePage](
         //    because the original URL might have query params that the matching page does not track
         val maybePageTitle = pageTitleOpt(page)
         dom.window.history.replaceState(
-          statedata = codec.encodeState(initialIndex, page),
+          statedata = encodeStateOrIndexOnly(initialIndex, page),
           title = maybePageTitle.getOrElse(dom.document.title),
           url = committedRelativeUrl
         )
@@ -502,43 +502,33 @@ class Router[BasePage](
         .getOrElse(routeFallback(currentUrl))
 
     val requestTry = Try {
-      if (ev.state == null) {
-        // Respond to hashChange events here.
-        // - hashChange events trigger popState events, like navigation
-        // - Unfortunately we can't easily tell which events are coming from hashChange except that ev.state is null
-        // - However, when navigating back to the original, initialUrl, ev.state would also normally be null,
-        //   but that's not a problem for us because we replaceState on page load, and that replaces the original
-        //   history record with one that does have ev.state
-        // - So end result is that we can tell that this here is a hashChange event just by looking at ev.state == null
-        // https://stackoverflow.com/a/33169145/2601788
-        appendHashChange(pageFromUrl())
-      } else {
-        codec.decodeState(ev.state) match {
-          case Some((destinationIndex, destinationPage)) =>
-            traverseHistory(destinationPage, destinationIndex)
-          case None =>
-            // The state is not null, but we can't decode a page from it.
-            AirstreamError.sendUnhandledError(
-              HistoryCodec.invalidStateException(ev.state)
-            )
-            val destinationPage =
-              pageFromUrl()
-            codec.decodeIndex(ev.state) match {
-              case Some(destinationIndex) =>
-                // Our index is there, but the page won't decode, e.g. because a new version
-                // of the app changed how pages are serialized. This is still a normal
-                // back / forward. When committed, we save the page again (see
-                // `commitNavigation`), so that this error does not repeat next time.
-                traverseHistory(destinationPage, destinationIndex)
-              case None =>
-                // Not our state, e.g. an entry saved by Waypoint v9 or older, or by other code
-                // calling `pushState`. Since the state is not null, this is not a hash change,
-                // but Back / Forward to an existing entry. We don't know in which direction or how
-                // far, because the entry has no index of ours. So we treat it like a hash change:
-                // a new entry right after the current one. If the user went Back, that's wrong.
-                appendHashChange(destinationPage)
-            }
-        }
+      val (maybeIndex, maybePageTry) = codec.decodeState(ev.state)
+
+      // The state has a page, but we could not decode it, e.g. because a new version of the
+      // app changed how pages are serialized, or because it's not our state at all. We report
+      // it, and get the page from the URL instead. When committed, we save the page again (see
+      // `commitNavigation`), so that this error does not repeat next time.
+      maybePageTry.foreach(_.failed.foreach(AirstreamError.sendUnhandledError))
+
+      // If the state has no page (null state, or we saved only the index), or we could not
+      // decode it, we get the page from the URL.
+      val destinationPage = maybePageTry.flatMap(_.toOption).getOrElse(pageFromUrl())
+
+      maybeIndex match {
+        case Some(destinationIndex) =>
+          traverseHistory(destinationPage, destinationIndex)
+        case None =>
+          // The entry has no index of ours. Usually, the state is null, because this is a new
+          // entry that the browser added for a hash change. (We save our state into every other
+          // entry, including the initial one, so null state means a hash change.)
+          // https://stackoverflow.com/a/33169145/2601788
+          //
+          // If the state is not null, this is Back / Forward to an existing entry that someone
+          // else saved, e.g. Waypoint v9 or older, or other code calling `pushState`. We don't
+          // know in which direction or how far, because the entry has no index of ours. So we
+          // treat it like a hash change: a new entry right after the current one. If the user
+          // went Back, that's wrong.
+          appendHashChange(destinationPage)
       }
     }
 
@@ -645,11 +635,26 @@ class Router[BasePage](
     }
   }
 
+  /** Our history state for this page. If `serializePage` throws, we report the error, and save
+    * only the index. That's enough to tell Back from Forward when the user returns to this
+    * entry, and the page will then come from the entry's URL.
+    */
+  private def encodeStateOrIndexOnly(index: Int, page: BasePage): String = {
+    Try(codec.encodeState(index, page)) match {
+      case Success(state) =>
+        state
+      case Failure(err) =>
+        AirstreamError.sendUnhandledError(err)
+        codec.encodeIndexOnly(index)
+    }
+  }
+
   private def commitNavigation(pending: NavigationRequest[BasePage]): Unit = {
-    // Lazy, so that for Back / Forward, an encoding error is thrown inside the `Try` below.
-    lazy val encodedState =
-      codec.encodeState(pending.destinationIndex, pending.page)
     setCommittedEntry(pending)
+
+    @inline def encodedState: String = {
+      encodeStateOrIndexOnly(pending.destinationIndex, pending.page)
+    }
 
     def replaceEntry(state: String): Unit = {
       dom.window.history.replaceState(
@@ -684,13 +689,17 @@ class Router[BasePage](
         //   to this entry fails to decode again.
         // - Otherwise, it's only for consistency: e.g. if the codec can still read an old
         //   format, this saves the page in the current one. We could skip it then.
-        // The browser has already moved, so if the page fails to encode, we report it, but
-        // still finish the navigation.
-        Try(encodedState) match {
+        // If the page fails to encode, we report it. If the entry's page still decodes, we keep
+        // it. Otherwise we save only the index, so that later visits don't report the decode
+        // error again. (The entry already has our index: that's how we got here.)
+        Try(codec.encodeState(pending.destinationIndex, pending.page)) match {
           case Success(state) =>
             replaceEntry(state)
           case Failure(err) =>
             AirstreamError.sendUnhandledError(err)
+            if (!codec.decodeState(dom.window.history.state)._2.exists(_.isSuccess)) {
+              replaceEntry(codec.encodeIndexOnly(pending.destinationIndex))
+            }
         }
     }
 
