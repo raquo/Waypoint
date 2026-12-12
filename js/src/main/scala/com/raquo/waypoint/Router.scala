@@ -122,10 +122,7 @@ class Router[BasePage](
     */
   val currentPageSignal: StrictSignal[BasePage] = {
     val forcedPage = forcePageBus.events.map { page =>
-      val pageTitle = getPageTitle(page)
-      if (pageTitle.nonEmpty) {
-        replacePageTitle(pageTitle)
-      }
+      pageTitleOpt(page).filter(_.nonEmpty).foreach(replacePageTitle)
       page
     }
 
@@ -154,13 +151,13 @@ class Router[BasePage](
         //  - `handlePopState` relies on us replacing the URL on page load as this sets a non-null state
         //  - We deliberately use `forceUrl` to prevent overwriting the URL with the canonical URL for the page
         //    because the original URL might have query params that the matching page does not track
-        val pageTitle = getPageTitle(page)
+        val maybePageTitle = pageTitleOpt(page)
         dom.window.history.replaceState(
           statedata = codec.encodeState(initialIndex, page),
-          title = pageTitle,
+          title = maybePageTitle.getOrElse(dom.document.title),
           url = committedRelativeUrl
         )
-        replacePageTitle(pageTitle)
+        maybePageTitle.foreach(replacePageTitle)
       }
 
       // Note: routeFallback can throw
@@ -406,6 +403,19 @@ class Router[BasePage](
 
   // --
 
+  /** The page's title, or None if `getPageTitle` throws. The title is not important enough
+    * to stop a navigation, so in that case we report the error and keep the current title.
+    */
+  private def pageTitleOpt(page: BasePage): Option[String] = {
+    Try(getPageTitle(page)) match {
+      case Success(title) =>
+        Some(title)
+      case Failure(err) =>
+        AirstreamError.sendUnhandledError(err)
+        None
+    }
+  }
+
   private def navigationRequestFromPage(
     page: BasePage,
     replace: Boolean
@@ -414,7 +424,7 @@ class Router[BasePage](
       page = page,
       kind = if (replace) NavigationKind.Replace else NavigationKind.Push,
       relativeUrl = relativeUrlForPage(page),
-      pageTitle = getPageTitle(page),
+      pageTitleOpt = pageTitleOpt(page),
       // #Note Built on where the *browser* is, not where the app is. Normally the same entry;
       //  not when this navigation supersedes a still-pending browser navigation: `pushState`
       //  appends after the entry the browser stands on, so that entry is what the new one
@@ -466,7 +476,7 @@ class Router[BasePage](
         page = destinationPage,
         kind = kind,
         relativeUrl = relativeUrl,
-        pageTitle = getPageTitle(destinationPage),
+        pageTitleOpt = pageTitleOpt(destinationPage),
         destinationIndex = destinationIndex
       )
     }
@@ -481,7 +491,7 @@ class Router[BasePage](
         page = page,
         kind = NavigationKind.HashChange,
         relativeUrl = relativeUrl,
-        pageTitle = getPageTitle(page),
+        pageTitleOpt = pageTitleOpt(page),
         destinationIndex = browserOriginIndex + 1
       )
     }
@@ -644,7 +654,7 @@ class Router[BasePage](
     def replaceEntry(state: String): Unit = {
       dom.window.history.replaceState(
         statedata = state,
-        title = pending.pageTitle,
+        title = pending.pageTitleOpt.getOrElse(dom.document.title),
         url = pending.relativeUrl
       )
     }
@@ -655,7 +665,7 @@ class Router[BasePage](
       case NavigationKind.Push =>
         dom.window.history.pushState(
           statedata = encodedState,
-          title = pending.pageTitle,
+          title = pending.pageTitleOpt.getOrElse(dom.document.title),
           url = pending.relativeUrl
         )
 
@@ -684,7 +694,7 @@ class Router[BasePage](
         }
     }
 
-    replacePageTitle(pending.pageTitle)
+    pending.pageTitleOpt.foreach(replacePageTitle)
     pageBus.emit(pending.page)
   }
 

@@ -4,6 +4,6 @@ private[waypoint] class NavigationRequest[Page](
   val page: Page,
   val kind: NavigationKind,
   val relativeUrl: String,
-  val pageTitle: String,
+  val pageTitleOpt: Option[String], // None if `getPageTitle` threw
   val destinationIndex: Int
 )

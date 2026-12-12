@@ -1,10 +1,13 @@
 package com.raquo.waypoint.browser
 
+import com.raquo.airstream.core.AirstreamError
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.{HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
+
+import scala.collection.mutable
 
 /** Back / Forward between our own entries: committed when allowed, undone when prevented.
   *
@@ -215,6 +218,43 @@ class BackForwardSpec extends BrowserNavigationSpec {
         }
         router.currentPageSignal.now() shouldBe LoginPage
       }
+    }
+  }
+
+  it("completes a Back to a page whose title fails, reports the error, and keeps the current title") {
+
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    val router = makeRouter(getPageTitle = { page =>
+      if (page == LoginPage) {
+        throw new Exception("Test title failed for LoginPage")
+      } else {
+        page.toString
+      }
+    })
+
+    router.pushState(LoginPage) // index 1
+    router.pushState(SignupPage) // index 2
+    dom.document.title shouldBe "SignupPage"
+    unhandledErrors.clear()
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+          dom.document.title shouldBe "SignupPage"
+          unhandledErrors.map(_.getMessage) shouldBe List("Test title failed for LoginPage")
+          spy.moves shouldBe Nil
+        }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
     }
   }
 }

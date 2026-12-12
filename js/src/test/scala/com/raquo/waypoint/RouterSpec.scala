@@ -95,6 +95,48 @@ class RouterSpec extends FreshHistorySpec {
     HistoryProbe.length shouldBe (entriesBefore + 1)
   }
 
+  it("a page title that fails does not stop the initial load, a push, or forcePage, and is reported") {
+
+    // The title is not important enough to stop a navigation. If `getPageTitle` throws, the
+    // router reports the error and keeps the current title.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+    try {
+      dom.document.title = "Before"
+      val router = makeRouter(getPageTitle = { page =>
+        if (page == LibraryPage(700) || page == LoginPage) {
+          throw new Exception(s"Test title failed for $page")
+        } else {
+          page.toString
+        }
+      })
+
+      expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+      dom.document.title shouldBe "Before"
+      unhandledErrors.map(_.getMessage) shouldBe List("Test title failed for LibraryPage(700)")
+
+      router.pushState(SignupPage)
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+      dom.document.title shouldBe "SignupPage"
+
+      router.pushState(LoginPage)
+      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+      dom.document.title shouldBe "SignupPage"
+      unhandledErrors should have size 2
+
+      router.forcePage(LibraryPage(700))
+      router.currentPageSignal.now() shouldBe LibraryPage(700)
+      dom.document.title shouldBe "SignupPage"
+      unhandledErrors should have size 3
+    } finally {
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+    }
+  }
+
   it("an async guard stream that errors fails open, reports the error, and does not wedge the router") {
 
     // A guard that *emits an error* (as opposed to answering true/false) is treated like a guard

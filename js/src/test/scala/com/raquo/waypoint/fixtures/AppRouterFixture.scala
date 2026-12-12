@@ -64,7 +64,8 @@ with PerTestOwner { this: Suite =>
     routeFallback: String => AppPage = url => throw new Exception(s"Test router has no route for URL: $url"),
     initialRelativeUrl: String = "/app/library/700",
     owner: Owner = testOwner,
-    codecSerializePage: AppPage => String = serializePage
+    codecSerializePage: AppPage => String = serializePage,
+    getPageTitle: AppPage => String = _.toString
   ): Router[AppPage] = {
     // Establish a known starting URL. `pushState` also drops any forward entries left over from
     // a previous test, so every test starts at the end of the session history, where
@@ -73,7 +74,7 @@ with PerTestOwner { this: Suite =>
     // matches a route, and leaves it unstamped if it does not.
     dom.window.history.pushState(null, "", initialRelativeUrl)
 
-    routerOnCurrentEntry(preventNavigation, routeFallback, owner, codecSerializePage)
+    routerOnCurrentEntry(preventNavigation, routeFallback, owner, codecSerializePage, getPageTitle)
   }
 
   /** Simulates a page reload: creates a router on the current history entry, without pushing a
@@ -110,14 +111,15 @@ with PerTestOwner { this: Suite =>
     routeFallback: String => AppPage = url => throw new Exception(s"Test router has no route for URL: $url"),
     owner: Owner = testOwner
   ): Router[AppPage] = {
-    routerOnCurrentEntry(preventNavigation, routeFallback, owner, serializePage)
+    routerOnCurrentEntry(preventNavigation, routeFallback, owner, serializePage, _.toString)
   }
 
   private def routerOnCurrentEntry(
     preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean],
     routeFallback: String => AppPage,
     owner: Owner,
-    codecSerializePage: AppPage => String
+    codecSerializePage: AppPage => String,
+    getPageTitle: AppPage => String
   ): Router[AppPage] = {
     val codec = new HistoryCodec[AppPage](
       serializePage = codecSerializePage,
@@ -127,7 +129,7 @@ with PerTestOwner { this: Suite =>
     new Router[AppPage](
       routes = routes,
       codec = codec,
-      getPageTitle = _.toString,
+      getPageTitle = getPageTitle,
       routeFallback = routeFallback,
       preventNavigation = preventNavigation,
       owner = owner
