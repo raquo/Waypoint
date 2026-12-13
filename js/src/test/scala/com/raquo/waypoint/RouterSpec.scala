@@ -434,4 +434,38 @@ class RouterSpec extends FreshHistorySpec {
     val second = reloadRouter(owner = newOwner())
     expectCurrent(second, SignupPage, "/signup/test", navigationIndex = 0)
   }
+
+  it("after the initial load fails, navigates without asking the guard") {
+
+    // The initial URL matches no route, and `routeFallback` throws, so the app has no page.
+    // There's nothing to leave, so the guard isn't asked.
+    var guardCalls = 0
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+    try {
+      val router = makeRouter(
+        initialRelativeUrl = "/nope/not-a-route", // `routeFallback` throws
+        preventNavigation = _ => {
+          guardCalls += 1
+          EventStream.fromValue(false)
+        }
+      )
+      router.currentPageSignal.tryNow().isFailure shouldBe true
+
+      router.pushState(SignupPage)
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+      guardCalls shouldBe 0
+      unhandledErrors shouldBe empty
+
+      // Now that the app has a page, the guard is asked as usual.
+      router.pushState(LoginPage)
+      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+      guardCalls shouldBe 1
+    } finally {
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+    }
+  }
 }

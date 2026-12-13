@@ -574,8 +574,20 @@ class Router[BasePage](
     // #Note `committedIndex` stays the same until this navigation completes, even if the browser already moved.
     //  If `preventNavigation` blocks this navigation, we take the browser back to `committedIndex`.
 
+    currentPageSignal.tryNow() match {
+      case Success(fromPage) =>
+        askPreventNavigation(pending, fromPage)
+      case Failure(_) =>
+        // The app has no page, because the initial load failed (e.g. `routeFallback` threw).
+        // There's nothing to leave, so we don't call `preventNavigation`, and allow the navigation.
+        resolveNavigation(pending, prevent = false)
+    }
+  }
+
+  private def askPreventNavigation(pending: PendingNavigation[BasePage], fromPage: BasePage): Unit = {
+    val request = pending.request
     val nav = NavigationEvent[BasePage](
-      fromPage = currentPageSignal.now(),
+      fromPage = fromPage,
       toPage = request.page,
       kind = request.kind,
       toRelativeUrl = request.relativeUrl
