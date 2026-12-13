@@ -200,24 +200,82 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
   it("never asks the browser to move by zero, which would reload the page") {
 
-    // `history.go(0)` reloads the document — wiping out this whole test run, not just failing
-    // this test — so a prevented navigation already at the committed entry must skip its undo
-    // entirely. Two entries stamped with the same index is what makes that happen.
-    var prevent = false
-    val router = makeRouter(preventNavigation = _ => EventStream.fromValue(prevent))
+    // `history.go(0)` reloads the document, which kills this whole test run, not just this test.
+    // So when a navigation is prevented and the browser is already on the entry the app is on,
+    // the router must not try to undo anything. A prevented `pushState` is the usual case: it
+    // never moved the browser.
+    val router = makeRouter(preventNavigation = _ => EventStream.fromValue(true))
 
-    router.pushState(LoginPage) // committed index 1
+    HistorySpy.use { spy =>
+      router.pushState(LoginPage)
+      withClue("there is no distance to undo, so nothing should have been requested: ") {
+        spy.moves shouldBe Nil
+      }
+      expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+    }
+  }
 
-    dom.window.history.pushState(s"1|${serializePage(SignupPage)}", "", "/signup/test")
+  it("does not ask the guard when Back returns to the entry the app is on") {
+
+    // E.g. other code, such as a dialog library, added an entry with `history.pushState`, so
+    // that Back closes the dialog. Back then returns to the entry the app is on, so there is no
+    // page to go to.
+    var asked = List.empty[NavigationKind]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev.kind
+      EventStream.fromValue(true)
+    })
+
+    router.pushState(LoginPage) // prevented, so the app stays on index 0
+    asked = Nil
+    dom.window.history.pushState("modal", "", "/hello/login")
 
     HistorySpy.useAsync { spy =>
-      prevent = true
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-        withClue("there is no distance to undo, so nothing should have been requested: ") {
-          spy.moves shouldBe Nil
-        }
-        router.currentPageSignal.now() shouldBe LoginPage
+        asked shouldBe Nil
+        spy.moves shouldBe Nil
+        expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
       }
+    }
+  }
+
+  it("cancels a pending Back without asking the guard again when Forward returns to the entry the app is on") {
+
+    val guardBus = new EventBus[Boolean]
+    var asked = List.empty[NavigationKind]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev.kind
+      guardBus.events
+    })
+
+    router.pushState(LoginPage) // index 1
+    guardBus.emit(false)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+    asked = Nil
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .flatMap { _ =>
+          asked shouldBe List(NavigationKind.Back) // pending
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }
+        }
+        .map { _ =>
+          withClue("returning to the entry the app is on is not a navigation: ") {
+            asked shouldBe List(NavigationKind.Back)
+          }
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+
+          // The Back is no longer pending, so its late answer does nothing.
+          guardBus.emit(false)
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+          spy.moves shouldBe Nil
+
+          // The router still knows where the browser is.
+          router.pushState(SignupPage)
+          guardBus.emit(false)
+          expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+        }
     }
   }
 

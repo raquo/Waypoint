@@ -42,6 +42,32 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("treats Forward to an entry without our index that has the app's URL as a new entry, not as the app's entry") {
+
+    // An entry without our index counts as the app's entry only if it has the app's URL and
+    // our undo is on its way. Otherwise it's a new entry, even if it has the app's URL, e.g.
+    // one that other code added with `history.pushState`.
+    val router = makeRouter()
+    router.pushState(LoginPage) // index 1
+    dom.window.history.pushState("modal", "", "/hello/login")
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .flatMap { _ =>
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }
+        }
+        .map { _ =>
+          // The router saves its state into the entry, like for a hash change.
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+          router.pushState(SignupPage)
+          expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 3)
+          spy.moves shouldBe Nil
+        }
+    }
+  }
+
   it("prevents a real hash change, undoes it by going back, and allows a later hash change") {
 
     var prevent = false

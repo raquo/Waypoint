@@ -1,7 +1,7 @@
 package com.raquo.waypoint
 
 import com.raquo.laminar.api.L._
-import com.raquo.waypoint.navigation.{NavigationKind, NavigationRequest, PendingNavigation, UndoExpectation}
+import com.raquo.waypoint.navigation.{NavigationKind, NavigationRequest, PendingNavigation}
 import org.scalajs.dom
 
 import scala.util.{Failure, Success, Try}
@@ -84,18 +84,28 @@ class Router[BasePage](
     */
   private var browserIndex: Int = 0
 
-  /** Set while an undo of a prevented browser navigation is in flight.
+  /** True from when we call `history.go` to undo a prevented browser navigation (see
+    * [[restoreCommittedEntry]]), until the browser is back on the entry the app is on, or the
+    * next navigation is committed.
     *
-    * The undo moves the browser, firing a `popState` we must ignore — else we would read our own
-    * undo as a fresh user navigation the other way, prevent that too, and undo the undo forever.
+    * We don't use this flag to spot the `popState` caused by our undo, e.g. "while the flag
+    * is set, ignore the next `popState`". That breaks in two ways:
+    *  - The user can press Back / Forward again before our undo lands. Then the next
+    *    `popState` is caused by the user's press, not by our undo, and we would ignore it.
+    *  - The browser can merge our undo and the user's press into one move, and fire just one
+    *    `popState` for both. Then no `popState` comes from our undo alone, and the flag would
+    *    stay set and make us ignore a later Back / Forward.
+    * Instead, we check where the browser landed (see [[isCommittedEntry]]).
     *
-    * It records *where the undo is meant to land*, rather than just "ignore the next `popState`".
-    * A bare flag would be wrong both ways: a user navigation can arrive before our undo (two quick
-    * Back presses) and wrongly consume it, and the browser may not deliver a `popState` for our
-    * own traversal at all (it can coalesce it with a pending one), leaving the flag to ambush a
-    * later real event.
+    * We only use this flag in two places:
+    *  - In [[isCommittedEntry]], if the app's entry has no index of ours (other code replaced
+    *    its state), we can only recognize it by its URL. We only do that while an undo is on
+    *    its way.
+    *  - In [[handlePopState]], when the browser lands on the app's entry, the flag tells us
+    *    whether that's most likely our undo (we keep any pending navigation), or the user
+    *    (we cancel it).
     */
-  private var pendingUndoOpt: Option[UndoExpectation] = None
+  private var undoInFlight: Boolean = false
 
   /** Relative URL of the entry [[committedIndex]] refers to. Only needed to recognize an undo that
     * lands on an entry without our index. The router saves its index into every entry the app
@@ -453,11 +463,22 @@ class Router[BasePage](
     // The browser has already moved, so the URL and `ev.state` describe where it now is.
     val relativeUrl = Utils.makeRelativeUrl(origin, currentUrl)
 
-    // Is this the `popState` fired by an undo of ours, not a navigation by the user? We check
-    // where the browser landed, not just whether an undo is outstanding: a user navigation can
-    // arrive before our undo's event and must not be mistaken for it.
-    if (pendingUndoOpt.exists(_.matches(codec.decodeIndex(ev.state), relativeUrl))) {
-      pendingUndoOpt = None
+    // If the browser landed on the entry the app is on, there's no page to go to, so this is
+    // not a navigation, and we don't ask `preventNavigation` about it. This happens when:
+    //  - our undo of a prevented navigation lands;
+    //  - the user presses Back while a navigation is pending, then Forward;
+    //  - other code added an entry with `history.pushState` (e.g. so that Back closes a
+    //    dialog), and the user presses Back.
+    if (isCommittedEntry(codec.decodeIndex(ev.state), relativeUrl)) {
+      if (undoInFlight) {
+        // Most likely, this is our undo. If a navigation is pending now, it started after we
+        // prevented the navigation we're undoing, so we keep it.
+        undoInFlight = false
+      } else {
+        // The user came here. Like any Back / Forward, this replaces a pending navigation,
+        // but there is no page to go to, so we just cancel it.
+        pendingNavigationOpt.foreach(supersede)
+      }
       browserIndex = committedIndex
       return
     }
@@ -626,6 +647,28 @@ class Router[BasePage](
     }
   }
 
+  /** Whether an entry is the entry the app is on.
+    *
+    * @param entryIndexOpt    our index saved in the entry, if it has one
+    * @param entryRelativeUrl the entry's URL
+    */
+  private def isCommittedEntry(
+    entryIndexOpt: Option[Int],
+    entryRelativeUrl: String
+  ): Boolean = {
+    entryIndexOpt match {
+      case Some(entryIndex) =>
+        entryIndex == committedIndex
+      case None =>
+        // The router saves its index into every entry the app is on, so if the app's entry has
+        // no index, other code replaced its state. Then we can only recognize it by its URL.
+        // We only trust a URL match while our undo is on its way. Otherwise, a different entry
+        // that has the same URL, e.g. one that other code added with `history.pushState`,
+        // would look like the app's entry.
+        undoInFlight && entryRelativeUrl == committedRelativeUrl
+    }
+  }
+
   /** Abandons a pending navigation in favour of a newer one.
     *
     * Nothing is undone here. A superseded router-initiated navigation never touched the browser;
@@ -734,7 +777,7 @@ class Router[BasePage](
     committedIndex = pending.destinationIndex
     committedRelativeUrl = pending.relativeUrl
     browserIndex = pending.destinationIndex
-    pendingUndoOpt = None
+    undoInFlight = false
   }
 
   /** Brings the browser back to the entry the app is on, undoing whatever move it made that we
@@ -755,7 +798,7 @@ class Router[BasePage](
   private def restoreCommittedEntry(): Unit = {
     val delta = committedIndex - browserIndex
     if (delta != 0) { // .go(0) would reload the document – avoid that.
-      pendingUndoOpt = Some(new UndoExpectation(committedIndex, committedRelativeUrl))
+      undoInFlight = true
       dom.window.history.go(delta)
     }
   }
