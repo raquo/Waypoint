@@ -9,7 +9,7 @@ import com.raquo.airstream.ownership.Subscription
   * stream is unsubscribed from so anything it started (a confirmation dialog, a server request)
   * is torn down with it.
   */
-final class PendingNavigation[Page](val request: NavigationRequest[Page]) {
+private[waypoint] final class PendingNavigation[Page](val request: NavigationRequest[Page]) {
 
   private var _isResolved: Boolean = false
 

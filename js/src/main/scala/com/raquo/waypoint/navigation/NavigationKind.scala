@@ -4,16 +4,17 @@ sealed trait NavigationKind
 
 object NavigationKind {
 
-  /** This navigation request was initiated by Waypoint.
-    * We do not update the URL or the browser history until we successfully process it.
-    * If we want to prevent this navigation, we can just ignore it.
+  /** This navigation request was initiated by your app, via the router.
+    * Waypoint does not update the URL or the browser history until the navigation is allowed.
+    * So to prevent it, Waypoint just drops it. (If it replaced a pending browser navigation,
+    * the browser may not be on the app's history entry, so Waypoint also sends it back there.)
     */
   sealed trait RouterInitiated extends NavigationKind
 
   /** This navigation request was initiated from the browser
-    * (e.g. suer clicking the browser "back" button).
-    * The URL and browser history are already been updated by the time we receive this request.
-    * If we want to "prevent" this navigation, we need to revert those changes.
+    * (e.g. user clicking the browser "back" button).
+    * The URL and browser history have already been updated by the time Waypoint receives this request.
+    * So to "prevent" this navigation, Waypoint sends the browser back to the entry it came from.
     */
   sealed trait BrowserInitiated extends NavigationKind
 

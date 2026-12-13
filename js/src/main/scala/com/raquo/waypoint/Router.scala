@@ -14,11 +14,12 @@ import scala.util.{Failure, Success, Try}
   *                              If none of the routes match the provided URL upon initial page load,
   *                              [[routeFallback]] will be used instead.
   *
-  * @param routeFallback       - receives URL as input (either initialUrl or on hashChange event) and returns a page
-  *                              to render when none of the routes match on initial page load.
+  * @param routeFallback       - receives a URL that none of the routes match, and returns a page to render for it.
+  *                              Used on initial page load, and when the user goes to a history entry whose state
+  *                              has no page we can decode (e.g. a `#fragment` change), and its URL matches no route.
   *                              When rendering a fallback page, the URL will stay the same.
   *                              If you want to perform any logic (such as redirects) in case of this fallback,
-  *                              put it in the renderer (whatever you have responding to router.\$currentPage).
+  *                              put it in the renderer (whatever you have responding to router.currentPageSignal).
   *
   * @param popStateEvents      - typically windowEvents(_.onPopState) in Laminar
   *
@@ -32,9 +33,9 @@ import scala.util.{Failure, Success, Try}
   *                              screen when started can take it down again when stopped), and the guard is asked
   *                              afresh about the new navigation. An answer that arrives from an abandoned stream
   *                              after that point is ignored.
-  *                              Note that browser back / forward navigations have already happened by the time
-  *                              Waypoint learns about them (this is how the History API works), so preventing
-  *                              those un-does the navigation internally.
+  *                              Note that browser Back / Forward navigations and `#fragment` changes have already
+  *                              happened by the time Waypoint learns about them (this is how the History API works),
+  *                              so to prevent one, Waypoint sends the browser back to the history entry it came from.
   *
   * @param owner               - typically unsafeWindowOwner in Laminar (if the router should never die, i.e. it's a whole app router)
   *
@@ -58,10 +59,10 @@ class Router[BasePage](
   currentUrl: => String = dom.window.location.href
 ) extends Router.All[BasePage] {
 
-  /** Sequential index of the history entry the app has navigated to — the entry whose page we
-    * render. Stamped into every history state record we write, so a `popState` can be told to be
-    * a back or a forward by comparing the target entry's index with this one. Nothing else can:
-    * two adjacent entries can share a URL.
+  /** Sequential index of the history entry the app has navigated to — the entry whose page the
+    * app shows. The router saves an index into every history entry it writes, so that on
+    * `popState`, it can tell Back from Forward by comparing the entry's index with this one.
+    * Nothing else can: two adjacent entries can share a URL.
     *
     * Tracks the *committed* position, not the browser's current one. The browser moves
     * before it tells us (a `popState` arrives after the fact), and we may refuse to follow, so
@@ -454,9 +455,10 @@ class Router[BasePage](
     )
   }
 
-  /** This method should be added as a listener on window popstate event. Note:
+  /** Handles the window's popstate event. Note:
     * - this event is fired when user navigates with back / forward browser functionality
     * - this event is fired when user changes the fragment / hash of the URL (e.g. by clicking a #link or editing the URL)
+    * - this event is fired when the router undoes a prevented navigation with `history.go`
     * - this event is not fired for initial page load, or when we call pushState or replaceState
     */
   private def handlePopState(ev: dom.PopStateEvent): Unit = {
@@ -634,8 +636,9 @@ class Router[BasePage](
           }
           .take(1)
           .foreach(prevent => resolveNavigation(pending, prevent))(using owner)
-        // A synchronous guard (the common `EventStream.fromValue` case) has already resolved this
-        // navigation by now, before we ever got hold of its subscription.
+        // A synchronous guard (the common `EventStream.fromValue` case) may have resolved this
+        // navigation by now, before we got hold of its subscription. It doesn't if we're inside
+        // an Airstream transaction (e.g. in a click handler): then the stream emits after it.
         if (pending.isResolved) {
           subscription.kill()
         } else {
