@@ -379,6 +379,47 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("saves the index into the initial entry even if routeFallback throws, so going Back to it is a Back") {
+
+    // The initial URL matches no route, and `routeFallback` throws. If we did not save our index
+    // in that entry, going Back to it would look like a new entry one step forward, and the next
+    // push would get the wrong index.
+    val unhandledErrors = mutable.Buffer[Throwable]()
+    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+
+    AirstreamError.registerUnhandledErrorCallback(errorCallback)
+    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+
+    val router = makeRouter(initialRelativeUrl = "/nope/not-a-route") // the default routeFallback throws
+    HistoryProbe.rawState shouldBe Some("0|")
+
+    router.pushState(LoginPage) // index 1
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          withClue("no route for the entry, and routeFallback threw: ") {
+            unhandledErrors should have size 1
+          }
+          // The app could not follow, so it stays where it was.
+          router.currentPageSignal.now() shouldBe LoginPage
+          dom.window.location.href shouldBe (origin + "/nope/not-a-route")
+
+          router.pushState(SignupPage)
+          withClue("the push follows the entry the browser is on (index 0): ") {
+            expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+          }
+          spy.moves shouldBe Nil
+        }
+    }.transform { res =>
+      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
+      res
+    }
+  }
+
   it("saves the fallback page into its history entry, so going Back to it is a Back") {
 
     // If we did not save our state in the fallback page's entry, going Back to it would look
