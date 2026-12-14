@@ -287,11 +287,10 @@ class RouterSpec extends FreshHistorySpec {
 
   it("does not act on a navigation that is superseded while its own guard is mid-emit") {
 
-    // Killing an Airstream subscription during a propagation only schedules its removal; the
-    // observer still sees the event that is already in flight. So a guard's answer can reach the
-    // router after the navigation it was about has been superseded — here by an app that reacts to
-    // the very same event by navigating. Acting on that answer would commit a navigation the
-    // router had already abandoned, on top of the one that replaced it.
+    // A guard's answer could reach the router after the navigation it was about has been
+    // superseded — here by an app that reacts to the very same event by navigating. Acting on
+    // that answer would commit a navigation the router had already abandoned, on top of the one
+    // that replaced it.
     val guardBus = new EventBus[Boolean]
     val router = makeRouter(preventNavigation = _ => guardBus.events)
     val entriesBefore = HistoryProbe.length

@@ -61,8 +61,7 @@ object HistoryProbe {
     *
     * The count is the point of the helper: an allowed browser navigation produces exactly one
     * popstate, whereas a *prevented* one produces two — the navigation itself, and the
-    * `history.back()` / `.forward()` the router issues to undo it (which the router then swallows
-    * via `suppressNextPopState`).
+    * `history.go(delta)` the router makes to undo it (which the router then ignores).
     *
     * "Exactly" is enforced in both directions. Too few events, and the call times out. Too many,
     * and it fails as soon as the extra one arrives — which is why it keeps listening for

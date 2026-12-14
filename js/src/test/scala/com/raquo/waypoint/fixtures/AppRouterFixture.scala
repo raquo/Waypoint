@@ -70,8 +70,7 @@ with PerTestOwner { this: Suite =>
     // Establish a known starting URL. `pushState` also drops any forward entries left over from
     // a previous test, so every test starts at the end of the session history, where
     // `history.back()` is available and `history.forward()` is not.
-    // `null` state, like a real page load: the router stamps this entry itself if the URL
-    // matches a route, and leaves it unstamped if it does not.
+    // `null` state, like a real page load. The router then saves its own state in this entry.
     dom.window.history.pushState(null, "", initialRelativeUrl)
 
     routerOnCurrentEntry(preventNavigation, routeFallback, owner, codecSerializePage, getPageTitle)

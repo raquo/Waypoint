@@ -31,6 +31,7 @@ class RapidPressesSpec extends BrowserNavigationSpec {
         .map { _ =>
           // Whatever the browser did with two queued traversals, every correction the router
           // made went forward, toward the entry it is committed to.
+          spy.moves should not be empty
           all(spy.moves) should be > 0
           // And all three answers agree again: rendered page, URL, and stamped index.
           expectCurrent(router, TextPage("c"), "/app/test/c", navigationIndex = 3)
@@ -67,6 +68,7 @@ class RapidPressesSpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStatesSettle() { spy.browserBack(); spy.browserBack(); spy.browserBack() }
         .map { _ =>
+          spy.moves should not be empty
           all(spy.moves) should be > 0
           expectCurrent(router, TextPage("c"), "/app/test/c", navigationIndex = 3)
         }
@@ -96,6 +98,7 @@ class RapidPressesSpec extends BrowserNavigationSpec {
           HistoryProbe
             .afterPopStatesSettle() { spy.browserForward(); spy.browserForward() }
             .map { _ =>
+              spy.moves should not be empty
               all(spy.moves) should be < 0
               expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
             }

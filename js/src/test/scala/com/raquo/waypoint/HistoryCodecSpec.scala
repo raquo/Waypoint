@@ -24,6 +24,16 @@ class HistoryCodecSpec extends UnitSpec {
     codec.decodeState("5|hello") shouldBe ((Some(5), Some(Success("hello"))))
   }
 
+  it("decodes a page that contains our separator") {
+    codec.decodeState("5|a|b") shouldBe ((Some(5), Some(Success("a|b"))))
+    codec.decodeIndex("5|a|b") shouldBe Some(5)
+  }
+
+  it("decodes a string that only looks like it has our index prefix as a whole page") {
+    codec.decodeState("|x") shouldBe ((None, Some(Success("|x"))))
+    codec.decodeState("abc|def") shouldBe ((None, Some(Success("abc|def"))))
+  }
+
   it("decodes an entry where we saved only the index, without an error") {
     codec.decodeState(codec.encodeIndexOnly(5)) shouldBe ((Some(5), None))
   }

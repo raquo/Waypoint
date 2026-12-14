@@ -358,6 +358,76 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("completes a hash change to a page whose title fails, reports the error, and keeps the current title") {
+
+    val router = makeRouter(getPageTitle = { page =>
+      if (page == LibraryPage(700) && dom.window.location.hash.nonEmpty) {
+        throw new Exception("Test title failed for LibraryPage(700) with a hash")
+      } else {
+        page.toString
+      }
+    })
+    dom.document.title shouldBe "LibraryPage(700)"
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { dom.window.location.hash = "#section" }
+        .map { _ =>
+          expectCurrent(router, LibraryPage(700), "/app/library/700#section", navigationIndex = 1)
+          dom.document.title shouldBe "LibraryPage(700)"
+          takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LibraryPage(700) with a hash")
+          spy.moves shouldBe Nil
+        }
+    }
+  }
+
+  it("cancels a pending navigation when the browser moves to an entry it can't route") {
+
+    // The user went somewhere while the guard was deciding, so the pending navigation must not
+    // commit, even though the app can't follow the user there.
+    val guardBus = new EventBus[Boolean]
+    var kinds = List.empty[NavigationKind]
+    val router = makeRouter(preventNavigation = { ev =>
+      kinds = kinds :+ ev.kind
+      guardBus.events
+    }) // the default routeFallback throws
+
+    // An entry that other code added, at a URL that matches no route.
+    dom.window.history.pushState(null, "", "/nope/not-a-route")
+
+    router.pushState(LoginPage) // index 1, added after the entry above
+    guardBus.emit(false)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+
+    router.pushState(SignupPage) // pending
+    kinds.lastOption shouldBe Some(NavigationKind.Push)
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          withClue("no route for the entry, and routeFallback threw: ") {
+            takeUnhandledErrors().map(_.getMessage) shouldBe List(
+              s"Test router has no route for URL: $origin/nope/not-a-route"
+            )
+          }
+          kinds.lastOption shouldBe Some(NavigationKind.Push) // the guard was not asked again
+
+          // The pending push's late answer must be ignored.
+          guardBus.emit(false)
+          router.currentPageSignal.now() shouldBe LoginPage
+          dom.window.location.href shouldBe (origin + "/nope/not-a-route")
+          spy.moves shouldBe Nil
+
+          // The entry has no index, so the router guesses that the browser went one entry
+          // forward, as for a hash change. (It really went one entry back.)
+          router.pushState(TextPage("after"))
+          guardBus.emit(false)
+          expectCurrent(router, TextPage("after"), "/app/test/after", navigationIndex = 3)
+        }
+    }
+  }
+
   it("saves the index into the initial entry even if routeFallback throws, so going Back to it is a Back") {
 
     // The initial URL matches no route, and `routeFallback` throws. If we did not save our index
