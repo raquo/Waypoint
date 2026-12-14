@@ -14,18 +14,18 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@v7
         with:
           submodules: true
       - name: Setup Node.js
-        uses: actions/setup-node@v3
+        uses: actions/setup-node@v7
         with:
-          node-version: "22"
+          node-version: "24"
           # cache: "npm"
       - name: Install Node.js test dependencies
         run: npm install
       - name: Setup JVM
-        uses: actions/setup-java@v3
+        uses: actions/setup-java@v6
         with:
           java-version: "21" # needed for SimpleFileServer class in Selenium test setup
           distribution: "temurin"
