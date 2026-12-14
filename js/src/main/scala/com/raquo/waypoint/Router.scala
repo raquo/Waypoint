@@ -108,9 +108,10 @@ class Router[BasePage](
     */
   private var undoInFlight: Boolean = false
 
-  /** Relative URL of the entry [[committedIndex]] refers to. Only needed to recognize an undo that
-    * lands on an entry without our index. The router saves its index into every entry the app
-    * is on, so this only happens if other code replaced that entry's state.
+  /** Relative URL of the entry [[committedIndex]] refers to, as the browser saved it. Only
+    * needed to recognize an undo that lands on an entry without our index. The router saves its
+    * index into every entry the app is on, so this only happens if other code replaced that
+    * entry's state.
     */
   private var committedRelativeUrl: String = ""
 
@@ -771,6 +772,11 @@ class Router[BasePage](
         }
     }
 
+    // We read the URL back from the browser, because the browser can change the URL that we
+    // give it, e.g. it saves `?query=it's` as `?query=it%27s`. Then it matches the URL that
+    // `handlePopState` gets when the browser returns to this entry.
+    committedRelativeUrl = Utils.makeRelativeUrl(origin, currentUrl)
+
     pending.pageTitleOpt.foreach(replacePageTitle)
     pageBus.emit(pending.page)
   }
@@ -778,7 +784,6 @@ class Router[BasePage](
   /** Records where we are now, and forgets any undo that was aiming at where we used to be. */
   private def setCommittedEntry(pending: NavigationRequest[BasePage]): Unit = {
     committedIndex = pending.destinationIndex
-    committedRelativeUrl = pending.relativeUrl
     browserIndex = pending.destinationIndex
     undoInFlight = false
   }

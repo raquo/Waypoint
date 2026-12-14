@@ -40,6 +40,55 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("recognizes its own undo landing on an entry without our index, even if the browser changed the URL that the app pushed") {
+
+    // The browser stores `?query=it's` as `?query=it%27s`. So when the undo lands, the
+    // entry's URL is not the URL that the router pushed. The router must still recognize it.
+    //
+    // Only the first navigation is prevented. If the router misreads its own undo as a new
+    // hash change, it then commits it instead of undoing again, so the browser doesn't keep
+    // going back past the start of the test.
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev
+      EventStream.fromValue(asked.size == 2) // only the hash change is prevented
+    })
+
+    router.pushState(SearchPage("it's")) // index 1
+    expectCurrent(router, SearchPage("it's"), "/search?query=it%27s", navigationIndex = 1)
+    // Other code replaced the state of the entry the app is on, so our index is gone.
+    dom.window.history.replaceState(null, "", dom.window.location.href)
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(2) { dom.window.location.hash = "#section" } // the hash change, and our undo of it
+        .map { _ =>
+          asked shouldBe List(
+            NavigationEvent[AppPage](
+              fromPage = LibraryPage(700),
+              toPage = SearchPage("it's"),
+              kind = NavigationKind.Push,
+              toRelativeUrl = "/search?query=it's"
+            ),
+            NavigationEvent[AppPage](
+              fromPage = SearchPage("it's"),
+              toPage = SearchPage("it's"),
+              kind = NavigationKind.HashChange,
+              toRelativeUrl = "/search?query=it%27s#section"
+            )
+          )
+          spy.moves shouldBe List(-1)
+          router.currentPageSignal.now() shouldBe SearchPage("it's")
+          dom.window.location.href shouldBe (origin + "/search?query=it%27s")
+          HistoryProbe.navigationIndex shouldBe None // the undo landed, and nothing was saved
+
+          // The router still knows that the app is on index 1.
+          router.pushState(LoginPage)
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+        }
+    }
+  }
+
   it("treats Forward to an entry without our index that has the app's URL as a new entry, not as the app's entry") {
 
     // An entry without our index counts as the app's entry only if it has the app's URL and
