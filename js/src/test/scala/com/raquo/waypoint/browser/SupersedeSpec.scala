@@ -1,7 +1,8 @@
 package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
-import com.raquo.waypoint.fixtures.{HistoryProbe, HistorySpy}
+import com.raquo.waypoint.NavigationEvent
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
@@ -16,9 +17,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
     val guardBus = new EventBus[Boolean]
     var defer = false
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
     val router = makeRouter(preventNavigation = { ev =>
-      kinds = kinds :+ ev.kind
+      asked = asked :+ ev
       if (defer) guardBus.events else EventStream.fromValue(false)
     })
 
@@ -39,8 +40,12 @@ class SupersedeSpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          kinds shouldBe List(
-            NavigationKind.Push, NavigationKind.Push, NavigationKind.Push, NavigationKind.Back
+          asked shouldBe List(
+            NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
+            NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
+            NavigationEvent[AppPage](SignupPage, TextPage("superseded"), NavigationKind.Push, "/app/test/superseded"),
+            // The app is still on SignupPage: the push above was never allowed.
+            NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
           )
           withClue("superseding a navigation must not move the browser: ") {
             spy.moves shouldBe Nil
@@ -53,8 +58,11 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .map { _ =>
           // Answering now answers the *Back*, not the navigation it replaced: the abandoned
           // `pushState` and its guard's subscription are gone.
+          val askedBeforeAnswer = asked
           guardBus.emit(false)
-          kinds should have size 4
+          withClue("the answer must not make the router ask the guard again: ") {
+            asked shouldBe askedBeforeAnswer
+          }
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
           withClue("the superseded pushState must not have created an entry: ") {
             HistoryProbe.length shouldBe entriesBefore
@@ -64,7 +72,11 @@ class SupersedeSpec extends BrowserNavigationSpec {
           // And the router carries on from where the Back left it, not from the index the
           // abandoned navigation was aiming at.
           defer = false
+          val askedBeforePush = asked
           router.pushState(TextPage("after"))
+          asked.drop(askedBeforePush.size) shouldBe List(
+            NavigationEvent[AppPage](LoginPage, TextPage("after"), NavigationKind.Push, "/app/test/after")
+          )
           expectCurrent(router, TextPage("after"), "/app/test/after", navigationIndex = 2)
         }
     }
@@ -74,9 +86,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
     val guardBus = new EventBus[Boolean]
     var defer = false
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
     val router = makeRouter(preventNavigation = { ev =>
-      kinds = kinds :+ ev.kind
+      asked = asked :+ ev
       if (defer) guardBus.events else EventStream.fromValue(false)
     })
 
@@ -91,7 +103,11 @@ class SupersedeSpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() } // pending: neither undone nor committed
         .map { _ =>
-          kinds.lastOption shouldBe Some(NavigationKind.Back)
+          asked shouldBe List(
+            NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
+            NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
+            NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+          )
 
           // While a browser navigation is pending, router and browser disagree by design:
           // the browser has already moved, so the URL is the destination, but the router has
@@ -104,8 +120,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
           defer = false
           router.pushState(LibraryPage(100))
 
-          kinds shouldBe List(
-            NavigationKind.Push, NavigationKind.Push, NavigationKind.Back, NavigationKind.Push
+          // The app is still on SignupPage: the Back was never allowed.
+          asked.drop(3) shouldBe List(
+            NavigationEvent[AppPage](SignupPage, LibraryPage(100), NavigationKind.Push, "/app/library/100")
           )
           withClue("superseding must not move the browser back first: ") {
             spy.moves shouldBe Nil
@@ -122,7 +139,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
           // The stack this leaves is coherent: Back from here lands on the entry the superseded
           // Back had moved to, and is recognized as a Back.
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            kinds.lastOption shouldBe Some(NavigationKind.Back)
+            asked.drop(4) shouldBe List(
+              NavigationEvent[AppPage](LibraryPage(100), LoginPage, NavigationKind.Back, "/hello/login")
+            )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
             spy.moves shouldBe Nil
           }
@@ -186,9 +205,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // browser back to where it started, so answering the first would render an entry the browser
     // is no longer on — desynchronizing page, URL and index.
     val guardBus = new EventBus[Boolean]
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
     val router = makeRouter(preventNavigation = { ev =>
-      kinds = kinds :+ ev.kind
+      asked = asked :+ ev
       if (ev.kind == NavigationKind.Back) guardBus.events else EventStream.fromValue(false)
     })
 
@@ -206,19 +225,27 @@ class SupersedeSpec extends BrowserNavigationSpec {
           withClue("neither Back was refused, so neither may have been undone: ") {
             spy.moves shouldBe Nil
           }
-          kinds shouldBe List(
-            NavigationKind.Push, NavigationKind.Push, NavigationKind.Push,
-            NavigationKind.Back, NavigationKind.Back
+          asked shouldBe List(
+            NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
+            NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
+            NavigationEvent[AppPage](SignupPage, TextPage("c"), NavigationKind.Push, "/app/test/c"),
+            NavigationEvent[AppPage](TextPage("c"), SignupPage, NavigationKind.Back, "/signup/test"),
+            // The app is still on TextPage("c"), so the second Back is a move from there too,
+            // two entries back, not a move from SignupPage that the app never showed.
+            NavigationEvent[AppPage](TextPage("c"), LoginPage, NavigationKind.Back, "/hello/login")
           )
           dom.window.location.href shouldBe (origin + "/hello/login")
           router.currentPageSignal.now() shouldBe TextPage("c")
 
           // One answer resolves the navigation actually outstanding — the second Back — and the
           // app lands where the browser really is, not one entry behind it.
+          val askedBeforeAnswer = asked
           guardBus.emit(false)
 
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-          kinds should have size 5
+          withClue("the answer must not make the router ask the guard again: ") {
+            asked shouldBe askedBeforeAnswer
+          }
         }
     }
   }

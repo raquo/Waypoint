@@ -1,7 +1,8 @@
 package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
-import com.raquo.waypoint.fixtures.{HistoryProbe, HistorySpy}
+import com.raquo.waypoint.NavigationEvent
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 
@@ -25,7 +26,7 @@ class ReloadSpec extends BrowserNavigationSpec {
     first.pushState(SignupPage) // index 2
     first.pushState(TextPage("c")) // index 3
 
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -35,7 +36,7 @@ class ReloadSpec extends BrowserNavigationSpec {
           firstPageOwner.killSubscriptions()
           val router = reloadRouter(
             preventNavigation = { ev =>
-              kinds = kinds :+ ev.kind
+              asked = asked :+ ev
               EventStream.fromValue(false) // allow everything
             }
           )
@@ -46,21 +47,30 @@ class ReloadSpec extends BrowserNavigationSpec {
         }
         .flatMap { router =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            kinds shouldBe List(NavigationKind.Back)
+            asked shouldBe List(
+              NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+            )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
             router
           }
         }
         .flatMap { router =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            kinds shouldBe List(NavigationKind.Back, NavigationKind.Forward)
+            asked shouldBe List(
+              NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
+              NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
+            )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
             router
           }
         }
         .flatMap { router =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            kinds shouldBe List(NavigationKind.Back, NavigationKind.Forward, NavigationKind.Forward)
+            asked shouldBe List(
+              NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
+              NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test"),
+              NavigationEvent[AppPage](SignupPage, TextPage("c"), NavigationKind.Forward, "/app/test/c")
+            )
             expectCurrent(router, TextPage("c"), "/app/test/c", navigationIndex = 3)
             withClue("allowed navigations must not be undone: ") {
               spy.moves shouldBe Nil
@@ -78,7 +88,7 @@ class ReloadSpec extends BrowserNavigationSpec {
     first.pushState(SignupPage) // index 2
     first.pushState(TextPage("c")) // index 3
 
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -87,7 +97,7 @@ class ReloadSpec extends BrowserNavigationSpec {
           firstPageOwner.killSubscriptions()
           val router = reloadRouter(
             preventNavigation = { ev =>
-              kinds = kinds :+ ev.kind
+              asked = asked :+ ev
               EventStream.fromValue(false)
             }
           )
@@ -98,7 +108,10 @@ class ReloadSpec extends BrowserNavigationSpec {
         }
         .flatMap { router =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            kinds shouldBe List(NavigationKind.Push, NavigationKind.Back)
+            asked shouldBe List(
+              NavigationEvent[AppPage](SignupPage, TextPage("new"), NavigationKind.Push, "/app/test/new"),
+              NavigationEvent[AppPage](TextPage("new"), SignupPage, NavigationKind.Back, "/signup/test")
+            )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
             spy.moves shouldBe Nil
           }
@@ -115,7 +128,7 @@ class ReloadSpec extends BrowserNavigationSpec {
     first.pushState(TextPage("c")) // index 3
 
     var prevent = false
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -124,7 +137,7 @@ class ReloadSpec extends BrowserNavigationSpec {
           firstPageOwner.killSubscriptions()
           reloadRouter(
             preventNavigation = { ev =>
-              kinds = kinds :+ ev.kind
+              asked = asked :+ ev
               EventStream.fromValue(prevent)
             }
           )
@@ -132,7 +145,9 @@ class ReloadSpec extends BrowserNavigationSpec {
         .flatMap { router =>
           prevent = true
           HistoryProbe.afterPopStates(2) { spy.browserBack() }.map { _ =>
-            kinds shouldBe List(NavigationKind.Back)
+            asked shouldBe List(
+              NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+            )
             withClue("a prevented Back must be undone by going one entry forward: ") {
               spy.moves shouldBe List(1)
             }
@@ -144,6 +159,12 @@ class ReloadSpec extends BrowserNavigationSpec {
           prevent = false
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+            withClue("our own undo must not have asked the guard: ") {
+              asked shouldBe List(
+                NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
+                NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+              )
+            }
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
             spy.moves shouldBe Nil
           }
@@ -160,7 +181,7 @@ class ReloadSpec extends BrowserNavigationSpec {
     first.pushState(TextPage("c")) // index 3
 
     var prevent = false
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -170,7 +191,7 @@ class ReloadSpec extends BrowserNavigationSpec {
           firstPageOwner.killSubscriptions()
           reloadRouter(
             preventNavigation = { ev =>
-              kinds = kinds :+ ev.kind
+              asked = asked :+ ev
               EventStream.fromValue(prevent)
             }
           )
@@ -178,7 +199,9 @@ class ReloadSpec extends BrowserNavigationSpec {
         .flatMap { router =>
           prevent = true
           HistoryProbe.afterPopStates(2) { spy.browserForward() }.map { _ =>
-            kinds shouldBe List(NavigationKind.Forward)
+            asked shouldBe List(
+              NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
+            )
             withClue("a prevented Forward must be undone by going one entry back: ") {
               spy.moves shouldBe List(-1)
             }
@@ -201,10 +224,10 @@ class ReloadSpec extends BrowserNavigationSpec {
     firstPageOwner.killSubscriptions()
 
     var prevent = false
-    var kinds = List.empty[NavigationKind]
+    var asked = List.empty[NavigationEvent[AppPage]]
     val router = reloadRouter(
       preventNavigation = { ev =>
-        kinds = kinds :+ ev.kind
+        asked = asked :+ ev
         EventStream.fromValue(prevent)
       }
     )
@@ -213,7 +236,9 @@ class ReloadSpec extends BrowserNavigationSpec {
     HistorySpy.useAsync { spy =>
       prevent = true
       HistoryProbe.afterPopStates(2) { spy.browserGo(-2) }.map { _ =>
-        kinds shouldBe List(NavigationKind.Back)
+        asked shouldBe List(
+          NavigationEvent[AppPage](TextPage("c"), LoginPage, NavigationKind.Back, "/hello/login")
+        )
         withClue("the undo must cover the whole distance, forward, in one move: ") {
           spy.moves shouldBe List(2)
         }

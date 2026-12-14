@@ -3,6 +3,7 @@ package com.raquo.waypoint
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.fixtures.{AppPage, FreshHistorySpec, HistoryProbe}
+import com.raquo.waypoint.navigation.NavigationKind
 
 import org.scalajs.dom
 
@@ -208,9 +209,9 @@ class RouterSpec extends FreshHistorySpec {
   it("lets a navigation requested while a guard is pending supersede the pending one") {
 
     val guardBus = new EventBus[Boolean]
-    var guardedPages = List.empty[AppPage]
+    var asked = List.empty[NavigationEvent[AppPage]]
     val router = makeRouter(preventNavigation = { ev =>
-      guardedPages = guardedPages :+ ev.toPage
+      asked = asked :+ ev
       guardBus.events
     })
 
@@ -224,7 +225,14 @@ class RouterSpec extends FreshHistorySpec {
     router.replaceState(TextPage("superseded"))
     router.pushState(LibraryPage(100))
 
-    guardedPages shouldBe List(LoginPage, SignupPage, TextPage("superseded"), LibraryPage(100))
+    // None of them was committed, so each one is a move away from the same page.
+    asked shouldBe List(
+      NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
+      NavigationEvent[AppPage](LibraryPage(700), SignupPage, NavigationKind.Push, "/signup/test"),
+      NavigationEvent[AppPage](LibraryPage(700), TextPage("superseded"), NavigationKind.Replace, "/app/test/superseded"),
+      NavigationEvent[AppPage](LibraryPage(700), LibraryPage(100), NavigationKind.Push, "/app/library/100")
+    )
+    val askedBeforeAnswer = asked
 
     // Superseding a navigation is not the same as performing it: nothing has been committed.
     expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
@@ -238,13 +246,14 @@ class RouterSpec extends FreshHistorySpec {
     expectCurrent(router, LibraryPage(100), "/app/library/100", navigationIndex = 1)
     HistoryProbe.length shouldBe (entriesBefore + 1)
 
-    // The emit above reached only the surviving navigation's guard, so no new question was asked
-    // and, more to the point, the three abandoned ones did not answer late.
-    guardedPages should have size 4
+    // The answer didn't make the router ask the guard again.
+    asked shouldBe askedBeforeAnswer
 
     // And the router is not left pending: the next navigation goes through the guard as usual.
     router.pushState(SignupPage)
-    guardedPages should have size 5
+    asked.drop(askedBeforeAnswer.size) shouldBe List(
+      NavigationEvent[AppPage](LibraryPage(100), SignupPage, NavigationKind.Push, "/signup/test")
+    )
     expectCurrent(router, LibraryPage(100), "/app/library/100", navigationIndex = 1)
 
     guardBus.emit(false)
