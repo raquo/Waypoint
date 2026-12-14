@@ -1,16 +1,25 @@
 package com.raquo.waypoint.fixtures
 
-import org.scalatest.{Failed, FutureOutcome}
+import com.raquo.airstream.core.AirstreamError
+import org.scalajs.dom
+import org.scalatest.{Failed, FutureOutcome, OutcomeOf}
 import org.scalatest.funspec.AsyncFunSpec
 
+import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
-import scala.util.{Failure, Success}
+import scala.util.{Failure, Success, Try}
 
 /** Base for specs that depend on the browser history being in a known state, e.g. because they
   * check `HistoryProbe.length`, or go Back / Forward.
   *
   * Before each test, it resets the session history with [[HistoryReset.rewind]], so every test
   * starts on the same entry (the anchor), no matter which specs ran before it.
+  *
+  * Every test also:
+  *  - collects Airstream's unhandled errors instead of printing them, and fails if it ends with
+  *    errors that it didn't take, see [[takeUnhandledErrors]];
+  *  - gets back the `document.title` it started with when it ends.
+  * Both happen even if the test fails, so the next test starts clean.
   *
   * The specs are async because the rewind is: the browser goes back on a later task of its event
   * loop. Test bodies that don't wait for anything can stay synchronous and return their last
@@ -30,11 +39,67 @@ with AppRouterFixture {
   override implicit val executionContext: ExecutionContext =
     scala.scalajs.concurrent.JSExecutionContext.queue
 
+  /** Airstream's unhandled errors that were reported during the current test, and that the test
+    * didn't take yet.
+    */
+  private val unhandledErrors = mutable.Buffer[Throwable]()
+
+  private val collectUnhandledError: Throwable => Unit = { err =>
+    unhandledErrors += err
+    ()
+  }
+
+  /** Returns Airstream's unhandled errors that were reported since the test started, or since the
+    * last call, and forgets them.
+    *
+    * A test fails if it ends with errors that it didn't take. So a test that expects errors must
+    * take them and check them, and every other test checks that there were none.
+    */
+  protected def takeUnhandledErrors(): List[Throwable] = {
+    val errors = unhandledErrors.toList
+    unhandledErrors.clear()
+    errors
+  }
+
   override def withFixture(test: NoArgAsyncTest): FutureOutcome = {
     new FutureOutcome(
       HistoryReset.rewind().transformWith {
         case Success(_) =>
-          super.withFixture(test).toFuture
+          // We start collecting after the rewind, so that only this test's errors count.
+          unhandledErrors.clear()
+          AirstreamError.registerUnhandledErrorCallback(collectUnhandledError)
+          AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+          val titleBefore = dom.document.title
+
+          // If the test body throws before it returns its Future (e.g. an assertion fails
+          // before the test's first wait), report that as this test's outcome. Otherwise it
+          // fails this Future, and scalatest aborts the whole spec instead.
+          val outcomeFuture = Try(super.withFixture(test).toFuture) match {
+            case Success(future) =>
+              future
+            case Failure(err) =>
+              Future.successful(OutcomeOf.outcomeOf(throw err))
+          }
+
+          outcomeFuture.transform { outcomeTry =>
+            dom.document.title = titleBefore
+            AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
+            AirstreamError.unregisterUnhandledErrorCallback(collectUnhandledError)
+            val leftoverErrors = takeUnhandledErrors()
+            outcomeTry.map { outcome =>
+              if (outcome.isSucceeded && leftoverErrors.nonEmpty) {
+                Failed(new Exception(
+                  s"Airstream reported ${leftoverErrors.size} unhandled error(s) that the test didn't take: " +
+                    leftoverErrors.mkString("; "),
+                  leftoverErrors.head
+                ))
+              } else {
+                // If the test failed anyway, we print the errors, they may explain the failure.
+                leftoverErrors.foreach(AirstreamError.consoleErrorCallback)
+                outcome
+              }
+            }
+          }
         case Failure(err) =>
           // Report the test as failed, without running it.
           Future.successful(Failed(err))

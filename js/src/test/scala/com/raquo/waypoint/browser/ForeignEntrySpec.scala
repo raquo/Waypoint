@@ -1,13 +1,10 @@
 package com.raquo.waypoint.browser
 
-import com.raquo.airstream.core.AirstreamError
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.{HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
-
-import scala.collection.mutable
 
 /** Entries without valid state of ours: hash change entries that the browser creates, entries
   * whose state other code replaced, and entries whose state we can't decode.
@@ -61,6 +58,11 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .map { _ =>
           // The router saves its state into the entry, like for a hash change.
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+          withClue("the other code's state is not a page that we can decode: ") {
+            takeUnhandledErrors().map(_.getMessage) shouldBe List(
+              "[Waypoint] Unable to deserialize history state: \"modal\""
+            )
+          }
           router.pushState(SignupPage)
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 3)
           spy.moves shouldBe Nil
@@ -115,12 +117,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // string with no `index|` prefix). On popState onto it, the URL is authoritative, so the
     // router recovers the page from the URL rather than throwing, reports the decode failure via
     // Airstream unhandled errors, and re-stamps the entry so a later back / forward decodes it.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-
     // An entry with undecodable state at a URL that matches a route, with the app's own entry
     // pushed on top of it (makeRouter pushes `/app/library/700`), leaving it one Back away.
     dom.window.history.pushState("undecodable-state-without-index", "", "/hello/login")
@@ -137,9 +133,10 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
 
           withClue("the decode failure must be reported exactly once, and not swallowed: ") {
-            unhandledErrors.map(_.getMessage) should have size 1
+            takeUnhandledErrors().map(_.getMessage) shouldBe List(
+              "[Waypoint] Unable to deserialize history state: \"undecodable-state-without-index\""
+            )
           }
-          unhandledErrors.head.getMessage should include("Unable to deserialize history state")
 
           withClue("an allowed recovery must not move the browser: ") {
             spy.moves shouldBe Nil
@@ -149,10 +146,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           router.pushState(SignupPage)
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
         }
-    }.transform { res =>
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-      res
     }
   }
 
@@ -160,12 +153,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // E.g. a new version of the app changed how pages are serialized. The old entries still have
     // our index, so going to them is still a normal Back, but we get the page from the URL.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-
     var prevent = false
     var kinds = List.empty[NavigationKind]
     val router = makeRouter(preventNavigation = { ev =>
@@ -194,7 +181,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
               spy.moves shouldBe List(1)
             }
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-            unhandledErrors should have size 1
+            takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"1|{not a page\"")
           }
         }
         .flatMap { _ =>
@@ -204,7 +191,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
             kinds shouldBe List(NavigationKind.Back, NavigationKind.Back)
             // expectCurrent also checks that the page was saved into the entry again.
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-            unhandledErrors should have size 2
+            takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"1|{not a page\"")
             spy.moves shouldBe Nil
           }
         }
@@ -214,13 +201,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
             .flatMap(_ => HistoryProbe.afterPopStates(1) { spy.browserBack() })
             .map { _ =>
               expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-              unhandledErrors should have size 2
             }
         }
-    }.transform { res =>
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-      res
     }
   }
 
@@ -256,12 +238,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // Waypoint v9 saved just the serialized page, without our index. E.g. the user had the old
     // version of the app open, then reloaded the page after a deploy, then went Back.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-
     var kinds = List.empty[NavigationKind]
     val router = makeRouter(preventNavigation = { ev =>
       kinds = kinds :+ ev.kind
@@ -282,13 +258,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         // The page comes from the state, with its `scrollPosition`. The entry now has our index
         // (the guessed one) and the page in the current format.
         expectCurrent(router, notePage, "/app/library/1/note/2", navigationIndex = 3)
-        unhandledErrors shouldBe empty
         spy.moves shouldBe Nil
       }
-    }.transform { res =>
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-      res
     }
   }
 
@@ -296,12 +267,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // The browser has already moved, so the router must still show the page and update its index.
     // Only saving the page into the entry fails.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-
     var failEncoding = false
     var kinds = List.empty[NavigationKind]
     val router = makeRouter(
@@ -336,7 +301,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           withClue("the entry must keep its old state, since encoding failed: ") {
             HistoryProbe.rawState shouldBe Some(oldState)
           }
-          unhandledErrors.map(_.getMessage) shouldBe List("Test codec failed to encode LoginPage")
+          takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode LoginPage")
           spy.moves shouldBe Nil
         }
         .flatMap { _ =>
@@ -345,14 +310,9 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
             kinds shouldBe List(NavigationKind.Push, NavigationKind.Push, NavigationKind.Back, NavigationKind.Forward)
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-            unhandledErrors should have size 1
             spy.moves shouldBe Nil
           }
         }
-    }.transform { res =>
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-      res
     }
   }
 
@@ -361,12 +321,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // If we can't get a page for the entry (`routeFallback` throws), the app stays on its page,
     // but the router must still know where the browser is, so that the next push gets the
     // right index.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-
     val router = makeRouter() // the default routeFallback throws
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -381,12 +335,15 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
-          unhandledErrors.clear()
+          takeUnhandledErrors() shouldBe Nil
           HistoryProbe.afterPopStates(1) { spy.browserForward() }
         }
         .map { _ =>
           withClue("both failures must be reported (undecodable page, no route): ") {
-            unhandledErrors should have size 2
+            takeUnhandledErrors().map(_.getMessage) shouldBe List(
+              "[Waypoint] Unable to deserialize history state: \"1|{not a page\"",
+              s"Test router has no route for URL: $origin/nope/not-a-route"
+            )
           }
           // The app could not follow, so it stays where it was.
           router.currentPageSignal.now() shouldBe LibraryPage(700)
@@ -398,10 +355,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           }
           spy.moves shouldBe Nil
         }
-    }.transform { res =>
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-      res
     }
   }
 
@@ -410,12 +363,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // The initial URL matches no route, and `routeFallback` throws. If we did not save our index
     // in that entry, going Back to it would look like a new entry one step forward, and the next
     // push would get the wrong index.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-
     val router = makeRouter(initialRelativeUrl = "/nope/not-a-route") // the default routeFallback throws
     HistoryProbe.rawState shouldBe Some("0|")
 
@@ -427,7 +374,9 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
           withClue("no route for the entry, and routeFallback threw: ") {
-            unhandledErrors should have size 1
+            takeUnhandledErrors().map(_.getMessage) shouldBe List(
+              s"Test router has no route for URL: $origin/nope/not-a-route"
+            )
           }
           // The app could not follow, so it stays where it was.
           router.currentPageSignal.now() shouldBe LoginPage
@@ -439,10 +388,6 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           }
           spy.moves shouldBe Nil
         }
-    }.transform { res =>
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-      res
     }
   }
 

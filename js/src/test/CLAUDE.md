@@ -66,6 +66,8 @@ the anchor.
 - `HistorySpy` records the moves the router makes (`back` / `forward` / `go`). Use its
   `browserBack` / `browserForward` / `browserGo` for the test's own moves, so they aren't recorded.
 - Assert on `history.length` only as a difference within one test, never as an absolute value.
+- **Airstream's unhandled errors fail the test**, unless the test takes them with
+  `takeUnhandledErrors()` and checks them. `FreshHistorySpec` collects them for every test.
 
 ## Limitations
 
@@ -80,4 +82,5 @@ the anchor.
   second, and the tests make many more. `--disable-ipc-flooding-protection` in
   `project/Selenium.scala` turns that off.
 - **Globals persist between tests:** `document.title`, window event listeners, Airstream's
-  unhandled error callbacks. Tests that change one must restore it, even if they fail.
+  unhandled error callbacks. `FreshHistorySpec` restores the title and the error callbacks after
+  every test, even if it fails. Tests that change any other global must restore it themselves.

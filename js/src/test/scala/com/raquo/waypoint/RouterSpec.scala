@@ -1,13 +1,10 @@
 package com.raquo.waypoint
 
-import com.raquo.airstream.core.AirstreamError
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.fixtures.{AppPage, FreshHistorySpec, HistoryProbe}
 
 import org.scalajs.dom
-
-import scala.collection.mutable
 
 /** Tests of router-initiated navigation (`pushState` / `replaceState`), and of the
   * `preventNavigation` guard as it applies to them.
@@ -99,45 +96,32 @@ class RouterSpec extends FreshHistorySpec {
 
     // The title is not important enough to stop a navigation. If `getPageTitle` throws, the
     // router reports the error and keeps the current title.
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+    dom.document.title = "Before"
+    val router = makeRouter(getPageTitle = { page =>
+      if (page == LibraryPage(700) || page == LoginPage) {
+        throw new Exception(s"Test title failed for $page")
+      } else {
+        page.toString
+      }
+    })
 
-    val titleBefore = dom.document.title
+    expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+    dom.document.title shouldBe "Before"
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LibraryPage(700)")
 
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-    try {
-      dom.document.title = "Before"
-      val router = makeRouter(getPageTitle = { page =>
-        if (page == LibraryPage(700) || page == LoginPage) {
-          throw new Exception(s"Test title failed for $page")
-        } else {
-          page.toString
-        }
-      })
+    router.pushState(SignupPage)
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+    dom.document.title shouldBe "SignupPage"
 
-      expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
-      dom.document.title shouldBe "Before"
-      unhandledErrors.map(_.getMessage) shouldBe List("Test title failed for LibraryPage(700)")
+    router.pushState(LoginPage)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+    dom.document.title shouldBe "SignupPage"
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LoginPage")
 
-      router.pushState(SignupPage)
-      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
-      dom.document.title shouldBe "SignupPage"
-
-      router.pushState(LoginPage)
-      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
-      dom.document.title shouldBe "SignupPage"
-      unhandledErrors should have size 2
-
-      router.forcePage(LibraryPage(700))
-      router.currentPageSignal.now() shouldBe LibraryPage(700)
-      dom.document.title shouldBe "SignupPage"
-      unhandledErrors should have size 3
-    } finally {
-      dom.document.title = titleBefore
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-    }
+    router.forcePage(LibraryPage(700))
+    router.currentPageSignal.now() shouldBe LibraryPage(700)
+    dom.document.title shouldBe "SignupPage"
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LibraryPage(700)")
   }
 
   it("an async guard stream that errors fails open, reports the error, and does not wedge the router") {
@@ -147,41 +131,31 @@ class RouterSpec extends FreshHistorySpec {
     // path), the error is surfaced as an unhandled Airstream error rather than swallowed, and the
     // pending navigation is resolved so the router is not blocked forever.
     val err = new Exception("guard boom")
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
+    val guardBus = new EventBus[Boolean]
+    val router = makeRouter(preventNavigation = _ => guardBus.events)
+    val entriesBefore = HistoryProbe.length
 
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-    try {
-      val guardBus = new EventBus[Boolean]
-      val router = makeRouter(preventNavigation = _ => guardBus.events)
-      val entriesBefore = HistoryProbe.length
+    router.pushState(LoginPage)
 
-      router.pushState(LoginPage)
+    // Still pending — nothing has committed while the guard has neither answered nor errored.
+    expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+    HistoryProbe.length shouldBe entriesBefore
 
-      // Still pending — nothing has committed while the guard has neither answered nor errored.
-      expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
-      HistoryProbe.length shouldBe entriesBefore
+    guardBus.writer.onError(err) // the guard stream errors instead of answering
 
-      guardBus.writer.onError(err) // the guard stream errors instead of answering
+    // Fail open: the navigation is committed, not blocked...
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+    HistoryProbe.length shouldBe (entriesBefore + 1)
 
-      // Fail open: the navigation is committed, not blocked...
-      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-      HistoryProbe.length shouldBe (entriesBefore + 1)
+    // ...and the error is reported, not silently dropped.
+    takeUnhandledErrors() shouldBe List(err)
 
-      // ...and the error is reported, not silently dropped.
-      unhandledErrors should contain (err)
-
-      // The router is not wedged: a following navigation is deferred to the guard as usual, and
-      // commits once the guard answers.
-      router.pushState(SignupPage)
-      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1) // still pending
-      guardBus.emit(false) // allow
-      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-    } finally {
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-    }
+    // The router is not wedged: a following navigation is deferred to the guard as usual, and
+    // commits once the guard answers.
+    router.pushState(SignupPage)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1) // still pending
+    guardBus.emit(false) // allow
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
   }
 
   it("a guard can prevent pushState conditionally, letting other navigations through") {
@@ -402,18 +376,13 @@ class RouterSpec extends FreshHistorySpec {
   }
 
   it("on load on a URL that matches no route, saves the fallback page, and sets its title") {
-    val titleBefore = dom.document.title
-    try {
-      dom.document.title = "Before"
-      val router = makeRouter(
-        routeFallback = _ => HomePage,
-        initialRelativeUrl = "/nope/not-a-route"
-      )
-      expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
-      dom.document.title shouldBe "HomePage"
-    } finally {
-      dom.document.title = titleBefore
-    }
+    dom.document.title = "Before"
+    val router = makeRouter(
+      routeFallback = _ => HomePage,
+      initialRelativeUrl = "/nope/not-a-route"
+    )
+    expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
+    dom.document.title shouldBe "HomePage"
   }
 
   it("on load, keeps the index of a fallback page's entry") {
@@ -440,32 +409,22 @@ class RouterSpec extends FreshHistorySpec {
     // The initial URL matches no route, and `routeFallback` throws, so the app has no page.
     // There's nothing to leave, so the guard isn't asked.
     var guardCalls = 0
-    val unhandledErrors = mutable.Buffer[Throwable]()
-    val errorCallback = (e: Throwable) => { unhandledErrors += e; () }
-    AirstreamError.registerUnhandledErrorCallback(errorCallback)
-    AirstreamError.unregisterUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-    try {
-      val router = makeRouter(
-        initialRelativeUrl = "/nope/not-a-route", // `routeFallback` throws
-        preventNavigation = _ => {
-          guardCalls += 1
-          EventStream.fromValue(false)
-        }
-      )
-      router.currentPageSignal.tryNow().isFailure shouldBe true
+    val router = makeRouter(
+      initialRelativeUrl = "/nope/not-a-route", // `routeFallback` throws
+      preventNavigation = _ => {
+        guardCalls += 1
+        EventStream.fromValue(false)
+      }
+    )
+    router.currentPageSignal.tryNow().isFailure shouldBe true
 
-      router.pushState(SignupPage)
-      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
-      guardCalls shouldBe 0
-      unhandledErrors shouldBe empty
+    router.pushState(SignupPage)
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+    guardCalls shouldBe 0
 
-      // Now that the app has a page, the guard is asked as usual.
-      router.pushState(LoginPage)
-      expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
-      guardCalls shouldBe 1
-    } finally {
-      AirstreamError.registerUnhandledErrorCallback(AirstreamError.consoleErrorCallback)
-      AirstreamError.unregisterUnhandledErrorCallback(errorCallback)
-    }
+    // Now that the app has a page, the guard is asked as usual.
+    router.pushState(LoginPage)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
+    guardCalls shouldBe 1
   }
 }
