@@ -5,6 +5,7 @@ import com.raquo.waypoint.NavigationEvent
 import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
+import org.scalajs.dom
 
 /** After a reload, the page loads on a history entry that already has our index, with more of
   * our entries before / after it. Back / Forward to those entries fires popstate in the
@@ -245,5 +246,115 @@ class ReloadSpec extends BrowserNavigationSpec {
         expectCurrent(router, TextPage("c"), "/app/test/c", navigationIndex = 3)
       }
     }
+  }
+
+  it("on reload, gets the page from the entry's saved state, keeping data that isn't in the URL") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter()
+    expectCurrent(router, NotePage(1, 2, 500), "/app/library/1/note/2", navigationIndex = 1)
+
+    // The saved page is still in the entry, so a later Back to it gets it too.
+    router.pushState(LoginPage) // index 2
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        expectCurrent(router, NotePage(1, 2, 500), "/app/library/1/note/2", navigationIndex = 1)
+        spy.moves shouldBe Nil
+      }
+    }
+  }
+
+  it("on reload, gets the page from the entry's saved state even if the URL has query params that the page doesn't have") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    // E.g. the server or other code added a query param. We keep the URL as it is.
+    dom.window.history.replaceState(dom.window.history.state, "", "/app/library/1/note/2?ref=email")
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter()
+    expectCurrent(router, NotePage(1, 2, 500), "/app/library/1/note/2?ref=email", navigationIndex = 1)
+  }
+
+  it("on reload, gets the page from the entry's saved state even if the browser changed the URL that the app pushed") {
+
+    // The browser saves `?query=it's` as `?query=it%27s`. The router must compare the URLs that
+    // its routes make for both pages, not the saved page's URL with the browser's URL.
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(SearchResultsPage(query = "it's", scrollPosition = 500)) // index 1
+    withClue("the browser must change the URL, or this test checks nothing: ") {
+      dom.window.location.href shouldBe (origin + "/search/results?query=it%27s")
+    }
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter()
+    expectCurrent(router, SearchResultsPage("it's", 500), "/search/results?query=it%27s", navigationIndex = 1)
+  }
+
+  it("on reload, gets the page from the URL if the saved page has a different URL") {
+
+    // E.g. other code changed the entry's URL, but kept our state. The URL wins, because it's
+    // what the user sees.
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    dom.window.history.replaceState(dom.window.history.state, "", "/app/library/1/note/3")
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter()
+    expectCurrent(router, NotePage(1, 3, 0), "/app/library/1/note/3", navigationIndex = 1)
+  }
+
+  it("on reload, gets the page from the URL if the saved page has no route") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    // `WorkspacePage` has no route in this router, so it has no URL to compare.
+    dom.window.history.replaceState(s"1|${serializePage(WorkspacePage("w"))}", "")
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter()
+    expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+  }
+
+  it("on reload, calls routeFallback if the URL matches no route, even if the entry has a saved page") {
+
+    // There is no page from the URL to check the saved page against.
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    dom.window.history.replaceState(dom.window.history.state, "", "/no-such-route")
+    firstPageOwner.killSubscriptions()
+
+    var fallbackUrls = List.empty[String]
+    val router = reloadRouter(routeFallback = { url =>
+      fallbackUrls = fallbackUrls :+ url
+      TextPage("fallback")
+    })
+    fallbackUrls shouldBe List(origin + "/no-such-route")
+    expectCurrent(router, TextPage("fallback"), "/no-such-route", navigationIndex = 1)
+  }
+
+  it("on reload, reports a saved page that fails to decode, gets the page from the URL, and saves it") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    dom.window.history.replaceState("1|not a page", "")
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter()
+    takeUnhandledErrors().map(_.getMessage) shouldBe List(
+      "[Waypoint] Unable to deserialize history state: \"1|not a page\""
+    )
+    // The page is saved again, so that this error does not repeat next time.
+    expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
   }
 }

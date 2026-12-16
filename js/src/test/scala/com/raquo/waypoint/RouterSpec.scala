@@ -378,6 +378,7 @@ class RouterSpec extends FreshHistorySpec {
   it("on load, keeps the index of an entry whose page no longer decodes, and routes from the URL") {
     dom.window.history.pushState("5|{not a page", "", "/hello/login")
     val router = reloadRouter()
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"5|{not a page\"")
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 5)
     router.pushState(SignupPage)
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
@@ -405,10 +406,12 @@ class RouterSpec extends FreshHistorySpec {
   it("on load, starts from 0 on an entry with state that is not ours, and saves its own state") {
     dom.window.history.pushState("someone-else's-state", "", "/hello/login")
     val first = reloadRouter(owner = newOwner())
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"someone-else's-state\"")
     expectCurrent(first, LoginPage, "/hello/login", navigationIndex = 0)
 
     dom.window.history.pushState(scala.scalajs.js.Dynamic.literal(foo = 1), "", "/signup/test")
     val second = reloadRouter(owner = newOwner())
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: {\"foo\":1}")
     expectCurrent(second, SignupPage, "/signup/test", navigationIndex = 0)
   }
 

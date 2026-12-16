@@ -12,6 +12,7 @@ object AppPage {
   case class LibraryPage(libraryId: Int) extends AppPage
   case class WorkspacePage(workspaceId: String) extends AppPage
   case class SearchPage(query: String) extends AppPage
+  case class SearchResultsPage(query: String, scrollPosition: Int) extends AppPage
   case class WorkspaceSearchPage(workspaceId: String, query: String) extends AppPage
   case class TextPage(text: String) extends AppPage
 
@@ -44,6 +45,7 @@ object AppPage {
   implicit val LibraryPageRW: ReadWriter[LibraryPage] = macroRW
   implicit val WorkspacePageRW: ReadWriter[WorkspacePage] = macroRW
   implicit val SearchPageRW: ReadWriter[SearchPage] = macroRW
+  implicit val SearchResultsPageRW: ReadWriter[SearchResultsPage] = macroRW
   implicit val WorkspaceSearchPageRW: ReadWriter[WorkspaceSearchPage] = macroRW
   implicit val TextPageRW: ReadWriter[TextPage] = macroRW
   implicit val legalPageRW: ReadWriter[LegalPage] = macroRW

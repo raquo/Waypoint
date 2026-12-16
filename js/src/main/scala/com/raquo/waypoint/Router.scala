@@ -144,8 +144,6 @@ class Router[BasePage](
         throw new WaypointException(s"Initial URL does not belong to origin: $initialUrl vs $origin/ - Use the full absolute URL for initialUrl, and don't include the trailing slash in origin")
       }
 
-      val maybeInitialRoutePage = pageForAbsoluteUrl(initialUrl)
-
       // Needed even if the URL matches no route, see `committedRelativeUrl` docs.
       committedRelativeUrl = Utils.makeRelativeUrl(origin, initialUrl)
 
@@ -157,8 +155,7 @@ class Router[BasePage](
       committedIndex = initialIndex
       browserIndex = initialIndex
 
-      // Note: routeFallback can throw
-      val initialPageTry = Try(maybeInitialRoutePage.getOrElse(routeFallback(initialUrl)))
+      val initialPageTry = initialPageForUrl(initialUrl)
 
       // Save our index in this entry, and the page if we have one, whether the page matched a
       // route or came from `routeFallback`. Otherwise the entry has no index of ours (e.g. its
@@ -648,6 +645,44 @@ class Router[BasePage](
       case Failure(err) =>
         AirstreamError.sendUnhandledError(err)
         resolveNavigation(pending, prevent = false) // fail open
+    }
+  }
+
+  /** The page to start on, when the router is created.
+    *
+    * If the current entry has a saved page with the same URL as the page that we get from
+    * `initialUrl`, we use the saved page, as on Back / Forward. E.g. on reload, this keeps data
+    * that's in the page, but not in the URL. Otherwise, we use the page from the URL.
+    *
+    * We compare the URLs that our routes make for both pages, not the current URL. The current
+    * URL can have query params that the page doesn't have, and the saved page should still match.
+    * Neither side comes from the browser, so it doesn't matter that the browser can change URLs.
+    *
+    * If the URLs are different (e.g. other code changed the URL, but kept our state), the URL
+    * wins, because it's what the user sees. If the saved page fails to decode, we report it.
+    *
+    * If the URL matches no route, we call `routeFallback`, and return its error if it throws.
+    */
+  private def initialPageForUrl(initialUrl: String): Try[BasePage] = {
+    pageForAbsoluteUrl(initialUrl) match {
+      case Some(urlPage) =>
+        codec.decodeState(dom.window.history.state)._2 match {
+          case Some(Success(savedPage)) =>
+            // `relativeUrlForPage` throws if the saved page has no route, then it doesn't match.
+            val sameUrl = Try(relativeUrlForPage(savedPage) == relativeUrlForPage(urlPage))
+            if (sameUrl.getOrElse(false)) {
+              Success(savedPage)
+            } else {
+              Success(urlPage)
+            }
+          case Some(Failure(err)) =>
+            AirstreamError.sendUnhandledError(err)
+            Success(urlPage)
+          case None =>
+            Success(urlPage)
+        }
+      case None =>
+        Try(routeFallback(initialUrl))
     }
   }
 

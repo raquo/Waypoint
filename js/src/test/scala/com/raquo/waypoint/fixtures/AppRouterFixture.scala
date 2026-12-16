@@ -9,8 +9,6 @@ import org.scalatest.{Assertion, Suite}
 import org.scalatest.matchers.should.Matchers
 import upickle.default._
 
-
-
 /** Routes, a router factory, and whole-state assertions shared by the navigation specs.
   *
   * The entire test suite runs in a single browser page, and therefore shares a single session
@@ -45,12 +43,26 @@ with PerTestOwner { this: Suite =>
     pattern = (root / "search") ? param[String]("query")
   )
 
+  /** Like [[searchRoute]], but the page also has data that isn't in the URL. */
+  protected val searchResultsRoute: Route[SearchResultsPage, String] = Route.onlyQuery[SearchResultsPage, String](
+    encode = page => page.query,
+    decode = arg => SearchResultsPage(arg, scrollPosition = 0),
+    pattern = (root / "search" / "results") ? param[String]("query")
+  )
+
   protected val loginRoute: Route[LoginPage.type, Unit] = Route.static(LoginPage, root / "hello" / "login")
 
   protected val signupRoute: Route[SignupPage.type, Unit] = Route.static(SignupPage, root / "signup" / "test")
 
-  protected val routes: List[Route[? <: AppPage, ?]] =
-    libraryRoute :: textRoute :: noteRoute :: searchRoute :: loginRoute :: signupRoute :: Nil
+  protected val routes: List[Route[? <: AppPage, ?]] = List(
+    libraryRoute,
+    textRoute,
+    noteRoute,
+    searchRoute,
+    searchResultsRoute,
+    loginRoute,
+    signupRoute
+  )
 
   /** Real origin of the test page. Under Selenium it includes the port of the server that serves
     * the test bundle, which is assigned at runtime, so tests must never hardcode it.
