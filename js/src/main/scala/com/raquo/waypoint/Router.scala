@@ -37,6 +37,24 @@ import scala.util.{Failure, Success, Try}
   *                              happened by the time Waypoint learns about them (this is how the History API works),
   *                              so to prevent one, Waypoint sends the browser back to the history entry it came from.
   *
+  * @param reconcileInitialPage - receives `(savedPage, urlPage)`, and returns the page to start on.
+  *
+  *                              Called on full page load* (e.g. reload, or Back to the app from another site)
+  *                              (*assuming that the router is initialized on page load), but only IF the saved page
+  *                              and the browser URL CAN be reconciled – i.e. if the history entry has a page saved
+  *                              by Waypoint, with the same URL as the page from the current URL. Otherwise, Waypoint
+  *                              starts on the page from the URL (or [[routeFallback]]).
+  *
+  *                              You can return either page, or merge them. In this callback, you can choose whether
+  *                              to recover `savedPage` fields that are missing from the URL, such as scroll position.
+  *
+  *                              You must return a page with the same URL: Waypoint keeps the current URL.
+  *                              If you return a page with a different URL, or throw, Waypoint reports the error, and
+  *                              starts on the page from the URL, ignoring your return value.
+  *
+  *                              Default: [[Router.useSavedPage]] (recover full saved page state).
+  *                              Prior to Waypoint v10.0.0, the default was [[Router.useUrlPage]] (ignore saved page state).
+  *
   * @param owner               - typically unsafeWindowOwner in Laminar (if the router should never die, i.e. it's a whole app router)
   *
   * @param origin              - e.g. "http://localhost:8080", without trailing slash
@@ -54,6 +72,7 @@ class Router[BasePage](
   routeFallback: String => BasePage = Router.throwOnUnknownUrl,
   popStateEvents: EventStream[dom.PopStateEvent] = windowEvents(_.onPopState),
   preventNavigation: NavigationEvent[BasePage] => EventStream[Boolean] = (_: NavigationEvent[BasePage]) => EventStream.fromValue(false),
+  reconcileInitialPage: (BasePage, BasePage) => BasePage = Router.useSavedPage[BasePage],
   protected val owner: Owner = unsafeWindowOwner,
   val origin: String = Router.canonicalDocumentOrigin,
   currentUrl: => String = dom.window.location.href
@@ -651,8 +670,10 @@ class Router[BasePage](
   /** The page to start on, when the router is created.
     *
     * If the current entry has a saved page with the same URL as the page that we get from
-    * `initialUrl`, we use the saved page, as on Back / Forward. E.g. on reload, this keeps data
-    * that's in the page, but not in the URL. Otherwise, we use the page from the URL.
+    * `initialUrl`, we let `reconcileInitialPage` choose between them. By default it returns the
+    * saved page, as on Back / Forward. E.g. on reload, this keeps data that's in the page, but not
+    * in the URL.
+    * Otherwise, we use the page from the URL.
     *
     * We compare the URLs that our routes make for both pages, not the current URL. The current
     * URL can have query params that the page doesn't have, and the saved page should still match.
@@ -668,10 +689,17 @@ class Router[BasePage](
       case Some(urlPage) =>
         codec.decodeState(dom.window.history.state)._2 match {
           case Some(Success(savedPage)) =>
+            val urlPageUrl = relativeUrlForPage(urlPage)
             // `relativeUrlForPage` throws if the saved page has no route, then it doesn't match.
-            val sameUrl = Try(relativeUrlForPage(savedPage) == relativeUrlForPage(urlPage))
+            val sameUrl = Try(relativeUrlForPage(savedPage) == urlPageUrl)
             if (sameUrl.getOrElse(false)) {
-              Success(savedPage)
+              Try(reconcileInitialPage(savedPage, urlPage)).flatMap(checkSameUrl(_, urlPageUrl)) match {
+                case Success(page) =>
+                  Success(page)
+                case Failure(err) =>
+                  AirstreamError.sendUnhandledError(err)
+                  Success(urlPage)
+              }
             } else {
               Success(urlPage)
             }
@@ -683,6 +711,25 @@ class Router[BasePage](
         }
       case None =>
         Try(routeFallback(initialUrl))
+    }
+  }
+
+  /** Returns `page` if its URL is `expectedUrl`, otherwise an error. For [[reconcileInitialPage]],
+    * which must not change the URL: Waypoint keeps the current URL, so a page with another URL
+    * would not match the URL that the user sees.
+    */
+  private def checkSameUrl(page: BasePage, expectedUrl: String): Try[BasePage] = {
+    Try(relativeUrlForPage(page)) match {
+      case Success(url) if url == expectedUrl =>
+        Success(page)
+      case Success(url) =>
+        Failure(new WaypointException(
+          s"reconcileInitialPage must return a page with the URL `$expectedUrl`, but it returned $page, with the URL `$url`. Using the page from the URL instead."
+        ))
+      case Failure(_) =>
+        Failure(new WaypointException(
+          s"reconcileInitialPage must return a page with the URL `$expectedUrl`, but it returned $page, which has no route. Using the page from the URL instead."
+        ))
     }
   }
 
@@ -918,6 +965,16 @@ object Router {
       Route.fragmentBasePath
     }
   }
+
+  /** For the `reconcileInitialPage` Router param: start on the page saved in the history entry,
+    * keeping data that isn't in the URL. This is the default.
+    */
+  def useSavedPage[Page]: (Page, Page) => Page = (savedPage, _) => savedPage
+
+  /** For the `reconcileInitialPage` Router param: always start on the page from the URL, as
+    * Waypoint did before v10.0.0. Data that isn't in the URL is lost on reload.
+    */
+  def useUrlPage[Page]: (Page, Page) => Page = (_, urlPage) => urlPage
 
   private val throwOnUnknownUrl = (url: String) => {
     throw new WaypointException("Unable to parse URL into a Page, it does not match any routes: " + url)

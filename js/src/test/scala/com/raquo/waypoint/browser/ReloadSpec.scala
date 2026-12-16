@@ -1,7 +1,7 @@
 package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
-import com.raquo.waypoint.NavigationEvent
+import com.raquo.waypoint.{NavigationEvent, Router}
 import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
@@ -355,6 +355,139 @@ class ReloadSpec extends BrowserNavigationSpec {
       "[Waypoint] Unable to deserialize history state: \"1|not a page\""
     )
     // The page is saved again, so that this error does not repeat next time.
+    expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+  }
+
+  it("on reload, with reconcileInitialPage = Router.useUrlPage, gets the page from the URL, and saves it, as before v10") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter(reconcileInitialPage = Router.useUrlPage)
+    expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+
+    // The page from the URL replaced the saved page, so a later Back to this entry gets it too.
+    router.pushState(LoginPage) // index 2
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+        spy.moves shouldBe Nil
+      }
+    }
+  }
+
+  it("on reload, passes the saved page and the page from the URL to reconcileInitialPage, and starts on the page it returns") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    firstPageOwner.killSubscriptions()
+
+    var calls = List.empty[(AppPage, AppPage)]
+    val router = reloadRouter(reconcileInitialPage = { (savedPage, urlPage) =>
+      calls = calls :+ ((savedPage, urlPage))
+      (savedPage, urlPage) match {
+        case (saved: NotePage, fromUrl: NotePage) =>
+          // A page that is neither of the two, so we know that the router used it.
+          fromUrl.copy(scrollPosition = saved.scrollPosition + 1)
+        case _ =>
+          urlPage
+      }
+    })
+    calls shouldBe List((NotePage(1, 2, 500), NotePage(1, 2, 0)))
+    expectCurrent(router, NotePage(1, 2, 501), "/app/library/1/note/2", navigationIndex = 1)
+  }
+
+  it("does not call reconcileInitialPage if there's no saved page with the same URL") {
+
+    var calls = List.empty[(AppPage, AppPage)]
+    val recordCall: (AppPage, AppPage) => AppPage = { (savedPage, urlPage) =>
+      calls = calls :+ ((savedPage, urlPage))
+      savedPage
+    }
+
+    // A new entry, with no saved page.
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner, reconcileInitialPage = recordCall)
+    expectCurrent(first, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+    calls shouldBe Nil
+
+    // The saved page has a different URL.
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    dom.window.history.replaceState(dom.window.history.state, "", "/app/library/1/note/3")
+    firstPageOwner.killSubscriptions()
+    val secondPageOwner = newOwner()
+    val second = reloadRouter(owner = secondPageOwner, reconcileInitialPage = recordCall)
+    expectCurrent(second, NotePage(1, 3, 0), "/app/library/1/note/3", navigationIndex = 1)
+    calls shouldBe Nil
+
+    // The saved page fails to decode.
+    dom.window.history.replaceState("1|not a page", "")
+    secondPageOwner.killSubscriptions()
+    val thirdPageOwner = newOwner()
+    val third = reloadRouter(owner = thirdPageOwner, reconcileInitialPage = recordCall)
+    takeUnhandledErrors().map(_.getMessage) shouldBe List(
+      "[Waypoint] Unable to deserialize history state: \"1|not a page\""
+    )
+    expectCurrent(third, NotePage(1, 3, 0), "/app/library/1/note/3", navigationIndex = 1)
+    calls shouldBe Nil
+
+    // The URL matches no route.
+    dom.window.history.replaceState(dom.window.history.state, "", "/no-such-route")
+    thirdPageOwner.killSubscriptions()
+    val router = reloadRouter(routeFallback = _ => TextPage("fallback"), reconcileInitialPage = recordCall)
+    expectCurrent(router, TextPage("fallback"), "/no-such-route", navigationIndex = 1)
+    calls shouldBe Nil
+  }
+
+  it("on reload, if reconcileInitialPage throws, reports the error, and starts on the page from the URL") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter(reconcileInitialPage = (_, _) => throw new Exception("Test reconcileInitialPage failed"))
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test reconcileInitialPage failed")
+    expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+  }
+
+  it("on reload, if reconcileInitialPage returns a page with a different URL, reports an error, and starts on the page from the URL") {
+
+    // E.g. the app resets a field that it thought was not in the URL, but it is.
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    firstPageOwner.killSubscriptions()
+
+    val router = reloadRouter(reconcileInitialPage = { (savedPage, urlPage) =>
+      savedPage match {
+        case saved: NotePage =>
+          saved.copy(noteId = 0)
+        case _ =>
+          urlPage
+      }
+    })
+    takeUnhandledErrors().map(_.getMessage) shouldBe List(
+      "[Waypoint] reconcileInitialPage must return a page with the URL `/app/library/1/note/2`, but it returned NotePage(1,0,500), with the URL `/app/library/1/note/0`. Using the page from the URL instead."
+    )
+    expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+  }
+
+  it("on reload, if reconcileInitialPage returns a page with no route, reports an error, and starts on the page from the URL") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
+    firstPageOwner.killSubscriptions()
+
+    // `WorkspacePage` has no route in this router.
+    val router = reloadRouter(reconcileInitialPage = (_, _) => WorkspacePage("w"))
+    takeUnhandledErrors().map(_.getMessage) shouldBe List(
+      "[Waypoint] reconcileInitialPage must return a page with the URL `/app/library/1/note/2`, but it returned WorkspacePage(w), which has no route. Using the page from the URL instead."
+    )
     expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
   }
 }

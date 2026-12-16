@@ -77,7 +77,8 @@ with PerTestOwner { this: Suite =>
     initialRelativeUrl: String = "/app/library/700",
     owner: Owner = testOwner,
     codecSerializePage: AppPage => String = serializePage,
-    getPageTitle: AppPage => String = _.toString
+    getPageTitle: AppPage => String = _.toString,
+    reconcileInitialPage: (AppPage, AppPage) => AppPage = Router.useSavedPage
   ): Router[AppPage] = {
     // Establish a known starting URL. `pushState` also drops any forward entries left over from
     // a previous test, so every test starts at the end of the session history, where
@@ -85,7 +86,7 @@ with PerTestOwner { this: Suite =>
     // `null` state, like a real page load. The router then saves its own state in this entry.
     dom.window.history.pushState(null, "", initialRelativeUrl)
 
-    routerOnCurrentEntry(preventNavigation, routeFallback, owner, codecSerializePage, getPageTitle)
+    routerOnCurrentEntry(preventNavigation, routeFallback, owner, codecSerializePage, getPageTitle, reconcileInitialPage)
   }
 
   /** Simulates a page reload: creates a router on the current history entry, without pushing a
@@ -120,9 +121,10 @@ with PerTestOwner { this: Suite =>
   protected def reloadRouter(
     preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean] = _ => EventStream.fromValue(false),
     routeFallback: String => AppPage = url => throw new Exception(s"Test router has no route for URL: $url"),
-    owner: Owner = testOwner
+    owner: Owner = testOwner,
+    reconcileInitialPage: (AppPage, AppPage) => AppPage = Router.useSavedPage
   ): Router[AppPage] = {
-    routerOnCurrentEntry(preventNavigation, routeFallback, owner, serializePage, _.toString)
+    routerOnCurrentEntry(preventNavigation, routeFallback, owner, serializePage, _.toString, reconcileInitialPage)
   }
 
   private def routerOnCurrentEntry(
@@ -130,7 +132,8 @@ with PerTestOwner { this: Suite =>
     routeFallback: String => AppPage,
     owner: Owner,
     codecSerializePage: AppPage => String,
-    getPageTitle: AppPage => String
+    getPageTitle: AppPage => String,
+    reconcileInitialPage: (AppPage, AppPage) => AppPage
   ): Router[AppPage] = {
     val codec = new HistoryCodec[AppPage](
       serializePage = codecSerializePage,
@@ -143,6 +146,7 @@ with PerTestOwner { this: Suite =>
       getPageTitle = getPageTitle,
       routeFallback = routeFallback,
       preventNavigation = preventNavigation,
+      reconcileInitialPage = reconcileInitialPage,
       owner = owner
     )
   }
