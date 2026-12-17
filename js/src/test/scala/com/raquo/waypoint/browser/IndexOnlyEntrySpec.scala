@@ -9,6 +9,8 @@ import org.scalactic
 import org.scalatest.Assertion
 import org.scalajs.dom
 
+import scala.scalajs.js
+
 /** Pages that the codec can't serialize: `serializePage` throws, or returns an empty string.
   * The router then saves only the index in the history entry, and when the user goes
   * Back / Forward to that entry, it gets the page from the entry's URL.
@@ -28,7 +30,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
   ): Assertion = {
     router.currentPageSignal.now() shouldBe page
     dom.window.location.href shouldBe (origin + relativeUrl)
-    HistoryProbe.rawState shouldBe Some(s"$navigationIndex|")
+    HistoryProbe.stateJson shouldBe js.JSON.stringify(ourState(navigationIndex, pageStr = null))
   }
 
   /** A codec that throws for `failPage`, but only while `fail()` is true. */
@@ -256,7 +258,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
     )
 
     router.pushState(LoginPage) // index 1
-    dom.window.history.replaceState("1|{not a page", "", "/hello/login")
+    dom.window.history.replaceState(ourState(1, "{not a page"), "", "/hello/login")
     router.pushState(SignupPage) // index 2
     failEncoding = true
 
@@ -271,7 +273,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
           )
           expectIndexOnly(router, LoginPage, "/hello/login", navigationIndex = 1)
           takeUnhandledErrors().map(_.getMessage) shouldBe List(
-            "[Waypoint] Unable to deserialize history state: \"1|{not a page\"",
+            """[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":"{not a page"}}""",
             "Test codec failed to encode LoginPage"
           )
         }
@@ -299,7 +301,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
   }
 
   it("on load, keeps the index of an entry with only the index, and saves the page into it") {
-    dom.window.history.pushState("5|", "", "/hello/login")
+    dom.window.history.pushState(ourState(5, pageStr = null), "", "/hello/login")
     val router = reloadRouter()
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 5)
 

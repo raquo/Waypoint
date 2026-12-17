@@ -7,6 +7,8 @@ import com.raquo.waypoint.navigation.NavigationKind
 
 import org.scalajs.dom
 
+import scala.scalajs.js
+
 /** Tests of router-initiated navigation (`pushState` / `replaceState`), and of the
   * `preventNavigation` guard as it applies to them.
   *
@@ -367,7 +369,7 @@ class RouterSpec extends FreshHistorySpec {
   // -- Initial load on an entry that already has state (e.g. after a reload)
 
   it("on load, keeps the index already saved in the current entry") {
-    dom.window.history.pushState(s"5|${serializePage(LoginPage)}", "", "/hello/login")
+    dom.window.history.pushState(ourState(5, serializePage(LoginPage)), "", "/hello/login")
     val router = reloadRouter()
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 5)
 
@@ -376,9 +378,9 @@ class RouterSpec extends FreshHistorySpec {
   }
 
   it("on load, keeps the index of an entry whose page no longer decodes, and routes from the URL") {
-    dom.window.history.pushState("5|{not a page", "", "/hello/login")
+    dom.window.history.pushState(ourState(5, "{not a page"), "", "/hello/login")
     val router = reloadRouter()
-    takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"5|{not a page\"")
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("""[Waypoint] Unable to deserialize history state: {"waypoint":{"index":5,"page":"{not a page"}}""")
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 5)
     router.pushState(SignupPage)
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
@@ -395,7 +397,7 @@ class RouterSpec extends FreshHistorySpec {
   }
 
   it("on load, keeps the index of a fallback page's entry") {
-    dom.window.history.pushState(s"5|${serializePage(HomePage)}", "", "/nope/not-a-route")
+    dom.window.history.pushState(ourState(5, serializePage(HomePage)), "", "/nope/not-a-route")
     val router = reloadRouter(routeFallback = _ => HomePage)
     expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 5)
 
@@ -409,10 +411,34 @@ class RouterSpec extends FreshHistorySpec {
     takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"someone-else's-state\"")
     expectCurrent(first, LoginPage, "/hello/login", navigationIndex = 0)
 
-    dom.window.history.pushState(scala.scalajs.js.Dynamic.literal(foo = 1), "", "/signup/test")
+    // A string is read as a page saved by Waypoint v10.0.0-M7 or older, so it fails to decode.
+    // An object without our field is just someone else's state: nothing of ours to decode, no error.
+    dom.window.history.pushState(js.Dynamic.literal(foo = 1), "", "/signup/test")
     val second = reloadRouter(owner = newOwner())
-    takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: {\"foo\":1}")
+    takeUnhandledErrors() shouldBe Nil
     expectCurrent(second, SignupPage, "/signup/test", navigationIndex = 0)
+  }
+
+  it("on load, reads our index and page even if other code added fields to the state, and then saves only ours") {
+    val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)
+    dom.window.history.pushState(
+      js.Dynamic.literal(foo = 1, waypoint = js.Dynamic.literal(index = 5, page = serializePage(notePage))),
+      "",
+      "/app/library/1/note/2"
+    )
+    val router = reloadRouter()
+    withClue("the page comes from the state, and the entry now has only our field: ") {
+      expectCurrent(router, notePage, "/app/library/1/note/2", navigationIndex = 5)
+    }
+  }
+
+  it("on load on an entry whose field of ours is broken, reports it, and starts from 0") {
+    dom.window.history.pushState(js.Dynamic.literal(waypoint = "hello"), "", "/hello/login")
+    val router = reloadRouter()
+    takeUnhandledErrors().map(_.getMessage) shouldBe List(
+      """[Waypoint] Unable to deserialize history state: {"waypoint":"hello"}"""
+    )
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 0)
   }
 
   it("after the initial load fails, navigates without asking the guard") {

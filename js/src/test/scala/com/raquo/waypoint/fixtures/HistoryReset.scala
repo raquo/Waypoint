@@ -25,7 +25,7 @@ import scala.util.{Failure, Success, Try}
   */
 object HistoryReset {
 
-  /** The `history.state` of the anchor entry. */
+  /** The `history.state` of the anchor entry. A plain string, not in Waypoint's format. */
   val anchorState: String = "waypoint-test-anchor"
 
   /** The anchor entry's index among the test page's entries (see `currentIndex`). */
@@ -69,12 +69,12 @@ object HistoryReset {
         case Success(_) =>
           dom.window.history.replaceState(anchorState, "", originalUrl)
           val newIndex = currentIndex()
-          if (HistoryProbe.rawState.contains(anchorState) && newIndex == anchorIndex) {
+          if ((HistoryProbe.state: Any) == anchorState && newIndex == anchorIndex) {
             Success(())
           } else {
             Failure(new HistoryResetException(
               s"HistoryReset: expected to be on the anchor entry, but history.state is " +
-                s"${HistoryProbe.rawState}, navigation index is $newIndex, URL is ${HistoryProbe.url}"
+                s"${HistoryProbe.stateJson}, navigation index is $newIndex, URL is ${HistoryProbe.url}"
             ))
           }
         case Failure(err) =>

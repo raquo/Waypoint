@@ -317,7 +317,7 @@ class ReloadSpec extends BrowserNavigationSpec {
     val first = makeRouter(owner = firstPageOwner)
     first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
     // `WorkspacePage` has no route in this router, so it has no URL to compare.
-    dom.window.history.replaceState(s"1|${serializePage(WorkspacePage("w"))}", "")
+    dom.window.history.replaceState(ourState(1, serializePage(WorkspacePage("w"))), "")
     firstPageOwner.killSubscriptions()
 
     val router = reloadRouter()
@@ -347,12 +347,12 @@ class ReloadSpec extends BrowserNavigationSpec {
     val firstPageOwner = newOwner()
     val first = makeRouter(owner = firstPageOwner)
     first.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 500)) // index 1
-    dom.window.history.replaceState("1|not a page", "")
+    dom.window.history.replaceState(ourState(1, "not a page"), "")
     firstPageOwner.killSubscriptions()
 
     val router = reloadRouter()
     takeUnhandledErrors().map(_.getMessage) shouldBe List(
-      "[Waypoint] Unable to deserialize history state: \"1|not a page\""
+      """[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":"not a page"}}"""
     )
     // The page is saved again, so that this error does not repeat next time.
     expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
@@ -424,12 +424,12 @@ class ReloadSpec extends BrowserNavigationSpec {
     calls shouldBe Nil
 
     // The saved page fails to decode.
-    dom.window.history.replaceState("1|not a page", "")
+    dom.window.history.replaceState(ourState(1, "not a page"), "")
     secondPageOwner.killSubscriptions()
     val thirdPageOwner = newOwner()
     val third = reloadRouter(owner = thirdPageOwner, reconcileInitialPage = recordCall)
     takeUnhandledErrors().map(_.getMessage) shouldBe List(
-      "[Waypoint] Unable to deserialize history state: \"1|not a page\""
+      """[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":"not a page"}}"""
     )
     expectCurrent(third, NotePage(1, 3, 0), "/app/library/1/note/3", navigationIndex = 1)
     calls shouldBe Nil

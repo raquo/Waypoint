@@ -556,13 +556,14 @@ class Router[BasePage](
       val (maybeIndex, maybePageTry) = codec.decodeState(ev.state)
 
       // The state has a page, but we could not decode it, e.g. because a new version of the
-      // app changed how pages are serialized, or because it's not our state at all. We report
+      // app changed how pages are serialized, or because our field is broken, or because it's
+      // other code's string state that we read as a page saved by an older Waypoint. We report
       // it, and get the page from the URL instead. When committed, we save the page again (see
       // `commitNavigation`), so that this error does not repeat next time.
       maybePageTry.foreach(_.failed.foreach(AirstreamError.sendUnhandledError))
 
-      // If the state has no page (null state, or we saved only the index), or we could not
-      // decode it, we get the page from the URL.
+      // If the state has no page (null state, we saved only the index, or it's other code's
+      // object state without our field), or we could not decode it, we get the page from the URL.
       val destinationPage = maybePageTry.flatMap(_.toOption).getOrElse(pageFromUrl())
 
       maybeIndex match {
@@ -575,11 +576,11 @@ class Router[BasePage](
           // https://stackoverflow.com/a/33169145/2601788
           //
           // If the state is not null, this is Back / Forward to an existing entry that someone
-          // else saved, e.g. Waypoint v9 or older, or other code calling `pushState`. (For a v9
-          // entry, we still get the page from its state, see `decodeState`.) We don't
-          // know in which direction or how far, because the entry has no index of ours. So we
-          // treat it like a hash change: a new entry right after the current one. If the user
-          // went Back, that's wrong.
+          // else saved, e.g. Waypoint v10.0.0-M7 or older, or other code calling `pushState`.
+          // (For an entry saved by an older Waypoint, we still get the page from its state, see
+          // `decodeState`.) We don't know in which direction or how far, because the entry has
+          // no index of ours. So we treat it like a hash change: a new entry right after the
+          // current one. If the user went Back, that's wrong.
           appendHashChange(destinationPage)
       }
     }
@@ -790,7 +791,7 @@ class Router[BasePage](
     * only the index. That's enough to tell Back from Forward when the user returns to this
     * entry, and the page will then come from the entry's URL.
     */
-  private def encodeStateOrIndexOnly(index: Int, page: BasePage): String = {
+  private def encodeStateOrIndexOnly(index: Int, page: BasePage): HistoryCodec.State = {
     Try(codec.encodeState(index, page)) match {
       case Success(state) =>
         state
@@ -803,11 +804,11 @@ class Router[BasePage](
   private def commitNavigation(pending: NavigationRequest[BasePage]): Unit = {
     setCommittedEntry(pending)
 
-    @inline def encodedState: String = {
+    @inline def encodedState: HistoryCodec.State = {
       encodeStateOrIndexOnly(pending.destinationIndex, pending.page)
     }
 
-    def replaceEntry(state: String): Unit = {
+    def replaceEntry(state: HistoryCodec.State): Unit = {
       dom.window.history.replaceState(
         statedata = state,
         title = pending.pageTitleOpt.getOrElse(dom.document.title),

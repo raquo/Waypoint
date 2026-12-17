@@ -38,24 +38,53 @@ object HistoryProbe {
     */
   def length: Int = dom.window.history.length
 
-  /** Raw History API state of the current entry. The router always writes a String. */
-  def rawState: Option[String] = {
-    (dom.window.history.state: Any) match {
-      case str: String => Some(str)
-      case _ => None
+  /** Raw History API state of the current entry. The router writes `{waypoint: {index, page}}`. */
+  def state: js.Any = dom.window.history.state
+
+  /** JSON of the current entry's state, to compare states by their contents. */
+  def stateJson: String = js.JSON.stringify(state)
+
+  /** The navigation index that the router saved in the current history entry.
+    *
+    * It is what lets the router tell a Back from a Forward, including between two entries with
+    * identical URLs, which nothing else can distinguish.
+    */
+  def navigationIndex: Option[Int] = {
+    waypointData.flatMap { data =>
+      (data.index: Any) match {
+        case index: Int => Some(index)
+        case _ => None
+      }
     }
   }
 
-  /** The navigation index that the router stamped onto the current history entry.
-    *
-    * It is the `index` half of the `"index|serializedPage"` state string, and it is what lets
-    * the router tell a Back from a Forward — including between two entries with identical URLs,
-    * which nothing else can distinguish.
+  /** The serialized page that the router saved in the current history entry.
+    * `None` if it saved only the index.
     */
-  def navigationIndex: Option[Int] = rawState.flatMap(splitState(_)._1)
+  def serializedPage: Option[String] = {
+    waypointData.flatMap { data =>
+      (data.page: Any) match {
+        case pageStr: String => Some(pageStr)
+        case _ => None
+      }
+    }
+  }
 
-  /** The serialized page that the router stamped onto the current history entry. */
-  def serializedPage: Option[String] = rawState.flatMap(splitState(_)._2)
+  /** Our `waypoint` field of the current entry's state, if it has one, and it's an object.
+    *
+    * We read it here by hand, not with `HistoryCodec`, so that the tests check the format.
+    */
+  private def waypointData: Option[js.Dynamic] = {
+    asObject(state).map(_.waypoint).flatMap(asObject)
+  }
+
+  private def asObject(value: js.Any): Option[js.Dynamic] = {
+    if (value != null && js.typeOf(value) == "object") {
+      Some(value.asInstanceOf[js.Dynamic]) // Safe: casts to JS types are not checked in Scala.js
+    } else {
+      None
+    }
+  }
 
   /** Runs `action`, then resolves once the window has fired exactly `count` `popstate` events.
     *
@@ -190,14 +219,5 @@ object HistoryProbe {
     action
 
     promise.future
-  }
-
-  private def splitState(state: String): (Option[Int], Option[String]) = {
-    val separatorIndex = state.indexOf('|')
-    if (separatorIndex > 0) {
-      (state.substring(0, separatorIndex).toIntOption, Some(state.substring(separatorIndex + 1)))
-    } else {
-      (None, None)
-    }
   }
 }

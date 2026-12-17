@@ -9,6 +9,8 @@ import org.scalatest.{Assertion, Suite}
 import org.scalatest.matchers.should.Matchers
 import upickle.default._
 
+import scala.scalajs.js
+
 /** Routes, a router factory, and whole-state assertions shared by the navigation specs.
   *
   * The entire test suite runs in a single browser page, and therefore shares a single session
@@ -70,6 +72,15 @@ with PerTestOwner { this: Suite =>
   protected lazy val origin: String = dom.window.location.origin
 
   protected def serializePage(page: AppPage): String = write(page)
+
+  /** History state in Waypoint's format, `{waypoint: {index, page}}`, for tests that write it
+    * themselves. Built by hand, not with `HistoryCodec`, so that the tests check the format.
+    *
+    * @param pageStr serialized page, or `null` for an entry with only the index
+    */
+  protected def ourState(navigationIndex: Int, pageStr: String): js.Object = {
+    js.Dynamic.literal(waypoint = js.Dynamic.literal(index = navigationIndex, page = pageStr))
+  }
 
   protected def makeRouter(
     preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean] = _ => EventStream.fromValue(false),
@@ -152,7 +163,7 @@ with PerTestOwner { this: Suite =>
   }
 
   /** Asserts the router's entire observable state at once: the page it renders, the URL the user
-    * sees, and the navigation index and page that it stamped onto the current history entry.
+    * sees, and the navigation index and page that it saved in the current history entry.
     *
     * Tests assert all of it after every step, so that a navigation which only half happened —
     * page updated but URL not, or URL updated but the index left behind — can not pass.
@@ -167,7 +178,6 @@ with PerTestOwner { this: Suite =>
   ): Assertion = {
     router.currentPageSignal.now() shouldBe page
     dom.window.location.href shouldBe (origin + relativeUrl)
-    HistoryProbe.navigationIndex shouldBe Some(navigationIndex)
-    HistoryProbe.serializedPage shouldBe Some(serializePage(page))
+    HistoryProbe.stateJson shouldBe js.JSON.stringify(ourState(navigationIndex, serializePage(page)))
   }
 }

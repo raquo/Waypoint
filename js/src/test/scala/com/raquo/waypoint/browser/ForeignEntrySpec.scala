@@ -7,6 +7,8 @@ import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
 
+import scala.scalajs.js
+
 /** Entries without valid state of ours: hash change entries that the browser creates, entries
   * whose state other code replaced, and entries whose state we can't decode.
   *
@@ -168,8 +170,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
   it("recovers from an undecodable history state by routing from the URL, reports it, and re-stamps the entry") {
 
-    // A same-document history entry holds non-null state the codec can't decode (here a bare
-    // string with no `index|` prefix). On popState onto it, the URL is authoritative, so the
+    // A same-document history entry holds non-null state the codec can't decode (here a string
+    // that `deserializePage` can't decode). On popState onto it, the URL is authoritative, so the
     // router recovers the page from the URL rather than throwing, reports the decode failure via
     // Airstream unhandled errors, and re-stamps the entry so a later back / forward decodes it.
     // An entry with undecodable state at a URL that matches a route, with the app's own entry
@@ -184,7 +186,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
           // Landed on the undecodable entry: the page is recovered from the URL, not the state,
-          // and expectCurrent also confirms the entry was re-stamped as `1|LoginPage`.
+          // and expectCurrent also confirms the entry was saved again with index 1 and LoginPage.
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
 
           withClue("the decode failure must be reported exactly once, and not swallowed: ") {
@@ -222,8 +224,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .flatMap { _ =>
-          // Corrupt the page half of the index 1 entry, keeping its index.
-          dom.window.history.replaceState("1|{not a page", "", "/hello/login")
+          // Corrupt the page of the index 1 entry, keeping its index.
+          dom.window.history.replaceState(ourState(1, "{not a page"), "", "/hello/login")
           HistoryProbe.afterPopStates(1) { spy.browserForward() }
         }
         .flatMap { _ =>
@@ -244,7 +246,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
               spy.moves shouldBe List(1)
             }
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-            takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"1|{not a page\"")
+            takeUnhandledErrors().map(_.getMessage) shouldBe List("""[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":"{not a page"}}""")
           }
         }
         .flatMap { _ =>
@@ -257,7 +259,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
             )
             // expectCurrent also checks that the page was saved into the entry again.
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-            takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"1|{not a page\"")
+            takeUnhandledErrors().map(_.getMessage) shouldBe List("""[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":"{not a page"}}""")
             spy.moves shouldBe Nil
           }
         }
@@ -290,7 +292,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // `scrollPosition` is not in the URL, only in the history state.
     val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
     router.pushState(notePage) // index 1
-    val oldFormat = "1|" + serializePage(notePage).replace(",", " , ")
+    val oldFormat = ourState(1, serializePage(notePage).replace(",", " , "))
     dom.window.history.replaceState(oldFormat, "", "/app/library/1/note/2")
     router.pushState(SignupPage) // index 2
 
@@ -341,6 +343,74 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     }
   }
 
+  it("on Back, reads our index and page even if other code added fields to the state, and then saves only ours") {
+
+    // E.g. another library called `history.replaceState({...history.state, foo: 1})`. Waypoint
+    // owns `history.state`, so it doesn't keep such fields when it saves the entry again.
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev
+      EventStream.fromValue(false) // allow everything
+    })
+
+    // `scrollPosition` is not in the URL, only in the history state.
+    val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
+    router.pushState(notePage) // index 1
+    dom.window.history.replaceState(
+      js.Dynamic.literal(foo = 1, waypoint = js.Dynamic.literal(index = 1, page = serializePage(notePage))),
+      "",
+      "/app/library/1/note/2"
+    )
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        asked shouldBe List(
+          NavigationEvent[AppPage](LibraryPage(700), notePage, NavigationKind.Push, "/app/library/1/note/2"),
+          NavigationEvent[AppPage](notePage, SignupPage, NavigationKind.Push, "/signup/test"),
+          NavigationEvent[AppPage](SignupPage, notePage, NavigationKind.Back, "/app/library/1/note/2")
+        )
+        withClue("the page comes from the state, and the entry now has only our field: ") {
+          expectCurrent(router, notePage, "/app/library/1/note/2", navigationIndex = 1)
+        }
+        spy.moves shouldBe Nil
+      }
+    }
+  }
+
+  it("on Back to an entry whose saved page is not a string, keeps its index, reports it, and gets the page from the URL") {
+
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev
+      EventStream.fromValue(false) // allow everything
+    })
+
+    router.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)) // index 1
+    dom.window.history.replaceState(
+      js.Dynamic.literal(waypoint = js.Dynamic.literal(index = 1, page = 42)),
+      "",
+      "/app/library/1/note/2"
+    )
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        withClue("the entry still has our index, so this is a Back: ") {
+          asked.drop(2) shouldBe List(
+            NavigationEvent[AppPage](SignupPage, NotePage(1, 2, 0), NavigationKind.Back, "/app/library/1/note/2")
+          )
+        }
+        takeUnhandledErrors().map(_.getMessage) shouldBe List(
+          """[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":42}}"""
+        )
+        // The page comes from the URL, so `scrollPosition` is lost. It's saved into the entry again.
+        expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
+        spy.moves shouldBe Nil
+      }
+    }
+  }
+
   it("completes a Back even if the page fails to encode, reports the error, and leaves the entry as it was") {
 
     // The browser has already moved, so the router must still show the page and update its index.
@@ -364,7 +434,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     router.pushState(LoginPage) // index 1
     // Save entry 1's page in an "old format" that still decodes (extra spaces), so that we can
     // see whether the router wrote into this entry or not.
-    val oldState = "1| " + serializePage(LoginPage)
+    val oldState = ourState(1, " " + serializePage(LoginPage))
     dom.window.history.replaceState(oldState, "", "/hello/login")
     router.pushState(SignupPage) // index 2
 
@@ -377,7 +447,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           router.currentPageSignal.now() shouldBe LoginPage
           dom.window.location.href shouldBe (origin + "/hello/login")
           withClue("the entry must keep its old state, since encoding failed: ") {
-            HistoryProbe.rawState shouldBe Some(oldState)
+            HistoryProbe.stateJson shouldBe js.JSON.stringify(oldState)
           }
           takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode LoginPage")
           spy.moves shouldBe Nil
@@ -413,7 +483,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .afterPopStates(1) { spy.browserBack() }
         .flatMap { _ =>
           // Make the page in the index 1 entry undecodable, and its URL unroutable.
-          dom.window.history.replaceState("1|{not a page", "", "/nope/not-a-route")
+          dom.window.history.replaceState(ourState(1, "{not a page"), "", "/nope/not-a-route")
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
         .flatMap { _ =>
@@ -424,7 +494,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .map { _ =>
           withClue("both failures must be reported (undecodable page, no route): ") {
             takeUnhandledErrors().map(_.getMessage) shouldBe List(
-              "[Waypoint] Unable to deserialize history state: \"1|{not a page\"",
+              """[Waypoint] Unable to deserialize history state: {"waypoint":{"index":1,"page":"{not a page"}}""",
               s"Test router has no route for URL: $origin/nope/not-a-route"
             )
           }
@@ -528,7 +598,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // in that entry, going Back to it would look like a new entry one step forward, and the next
     // push would get the wrong index.
     val router = makeRouter(initialRelativeUrl = "/nope/not-a-route") // the default routeFallback throws
-    HistoryProbe.rawState shouldBe Some("0|")
+    HistoryProbe.stateJson shouldBe js.JSON.stringify(ourState(0, pageStr = null))
 
     router.pushState(LoginPage) // index 1
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -605,6 +675,75 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
             )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
             spy.moves shouldBe Nil
+          }
+        }
+    }
+  }
+
+  it("undoes a prevented Back onto an entry without our index by going forward") {
+
+    // Other code added an entry with its own state (here: a page saved by Waypoint v9, so
+    // there's no decode error). It has no index of ours, so the router can't tell from the
+    // entry which way the browser went.
+    var prevent = false
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev
+      EventStream.fromValue(prevent)
+    })
+
+    dom.window.history.pushState(serializePage(TextPage("foreign")), "", "/app/test/foreign") // v9 format
+    router.pushState(LoginPage) // index 1, added after the entry above
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+
+    HistorySpy.useAsync { spy =>
+      prevent = true
+      HistoryProbe
+        .afterPopStatesSettle() { spy.browserBack() }
+        .map { _ =>
+          asked shouldBe List(
+            NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
+            NavigationEvent[AppPage](LoginPage, TextPage("foreign"), NavigationKind.Back, "/app/test/foreign")
+          )
+          withClue("the user went Back, so the undo must go forward: ") {
+            spy.moves shouldBe List(1)
+          }
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+        }
+    }
+  }
+
+  it("after an allowed Back onto an entry without our index, going Forward is a Forward, and undoing it goes back") {
+
+    var prevent = false
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(preventNavigation = { ev =>
+      asked = asked :+ ev
+      EventStream.fromValue(prevent)
+    })
+
+    dom.window.history.pushState(serializePage(TextPage("foreign")), "", "/app/test/foreign") // v9 format
+    router.pushState(LoginPage) // index 1, added after the entry above
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          router.currentPageSignal.now() shouldBe TextPage("foreign")
+          dom.window.location.href shouldBe (origin + "/app/test/foreign")
+          spy.moves shouldBe Nil
+        }
+        .flatMap { _ =>
+          prevent = true
+          HistoryProbe.afterPopStatesSettle() { spy.browserForward() }.map { _ =>
+            asked.drop(2) shouldBe List(
+              NavigationEvent[AppPage](TextPage("foreign"), LoginPage, NavigationKind.Forward, "/hello/login")
+            )
+            withClue("the user went Forward, so the undo must go back: ") {
+              spy.moves shouldBe List(-1)
+            }
+            router.currentPageSignal.now() shouldBe TextPage("foreign")
+            dom.window.location.href shouldBe (origin + "/app/test/foreign")
           }
         }
     }
