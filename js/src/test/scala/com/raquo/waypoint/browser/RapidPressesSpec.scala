@@ -2,7 +2,8 @@ package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.{NavigationEvent, Router}
-import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Prevent}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
@@ -155,13 +156,10 @@ class RapidPressesSpec extends BrowserNavigationSpec {
 
     // One popstate per Back, each committed right away, so each writes its state into the
     // browser's entry, which is still that event's entry (see `HistoryEventsSpec`).
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
     pushFiveEntries(router)
-    asked = Nil
+    guard.asked = Nil
 
     HistorySpy.useAsync { spy =>
       recordBurst(router, spy) { (1 to 5).foreach(_ => spy.browserBack()) }
@@ -169,7 +167,7 @@ class RapidPressesSpec extends BrowserNavigationSpec {
           // Pure Back bursts aren't merged: one event per press.
           seen.map(_.browserIndex) shouldBe List(4, 3, 2, 1, 0)
           expectEachCommitted(seen, spy.moves)
-          asked shouldBe (4 to 0 by -1).map { index =>
+          guard.asked shouldBe (4 to 0 by -1).map { index =>
             NavigationEvent[AppPage](entries(index + 1)._1, entries(index)._1, NavigationKind.Back, entries(index)._2)
           }.toList
           spy.moves shouldBe Nil
@@ -239,16 +237,13 @@ class RapidPressesSpec extends BrowserNavigationSpec {
 
     // The browser merges such a burst into fewer popstates (see `HistoryEventsSpec`). Each one
     // that arrives is a navigation from the page the previous one committed.
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     HistorySpy.useAsync { spy =>
       pushFiveEntriesAndGoBackToThree(router, spy)
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           recordBurst(router, spy) { mixedBurst(spy) }
         }
         .map { seen =>
@@ -256,8 +251,8 @@ class RapidPressesSpec extends BrowserNavigationSpec {
           seen.map(_.browserIndex) shouldBe List(2, 1, 2)
           expectEachCommitted(seen, spy.moves)
           // One guard call per event, each a step from the page the previous one committed.
-          asked.map(ev => indexOfPage(ev.toPage)) shouldBe seen.map(_.browserIndex)
-          expectChainedEvents(asked, fromPage = TextPage("c"))
+          guard.asked.map(ev => indexOfPage(ev.toPage)) shouldBe seen.map(_.browserIndex)
+          expectChainedEvents(guard.asked, fromPage = TextPage("c"))
           spy.moves shouldBe Nil
           expectEntry(router, 2)
         }
@@ -304,25 +299,21 @@ class RapidPressesSpec extends BrowserNavigationSpec {
     // Rapid prevented Backs stress the undo: a later Back's popstate can arrive before an
     // earlier undo's, so recognizing an undo must not rely on ordering. Every undo aims at the
     // app's entry, however far the browser wandered.
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
     pushFiveEntries(router)
-    asked = Nil
+    guard.asked = Nil
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
       recordBurst(router, spy) { spy.browserBack(); spy.browserBack() }
         .map { seen =>
           // The second Back drops our first undo, so we undo both Backs with +2.
-          expectPreventedBurst(seen, spy.moves, asked, presses = 2, appIndex = 5, expectedIndexes = List(4, 3, 5), expectedMoves = List(1, 2))
+          expectPreventedBurst(seen, spy.moves, guard.asked, presses = 2, appIndex = 5, expectedIndexes = List(4, 3, 5), expectedMoves = List(1, 2))
           expectEntry(router, 5)
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           expectAllEntriesIntact(router, spy, fromIndex = 5)
         }
         .map(_ => succeed)
@@ -331,24 +322,20 @@ class RapidPressesSpec extends BrowserNavigationSpec {
 
   it("in a burst of 3 Back presses that are all prevented, gets fewer events than moves, undoes each to the app's entry, and keeps every entry intact") {
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
     pushFiveEntries(router)
-    asked = Nil
+    guard.asked = Nil
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
       recordBurst(router, spy) { spy.browserBack(); spy.browserBack(); spy.browserBack() }
         .map { seen =>
-          expectPreventedBurst(seen, spy.moves, asked, presses = 3, appIndex = 5, expectedIndexes = List(4, 3, 2, 3, 5), expectedMoves = List(1, 2, 3, 2))
+          expectPreventedBurst(seen, spy.moves, guard.asked, presses = 3, appIndex = 5, expectedIndexes = List(4, 3, 2, 3, 5), expectedMoves = List(1, 2, 3, 2))
           expectEntry(router, 5)
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           expectAllEntriesIntact(router, spy, fromIndex = 5)
         }
         .map(_ => succeed)
@@ -358,27 +345,23 @@ class RapidPressesSpec extends BrowserNavigationSpec {
   it("in a burst of 2 Forward presses that are all prevented, gets fewer events than moves, undoes each to the app's entry, and keeps every entry intact") {
 
     // Mirror image of the Back burst: the undos go Back.
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     HistorySpy.useAsync { spy =>
       pushFiveEntriesAndGoBackToThree(router, spy)
         .flatMap { _ =>
-          prevent = true
-          asked = Nil
+          guard.answer = _ => Prevent
+          guard.asked = Nil
           spy.reset()
           recordBurst(router, spy) { spy.browserForward(); spy.browserForward() }
         }
         .map { seen =>
-          expectPreventedBurst(seen, spy.moves, asked, presses = 2, appIndex = 3, expectedIndexes = List(4, 5, 3), expectedMoves = List(-1, -2))
+          expectPreventedBurst(seen, spy.moves, guard.asked, presses = 2, appIndex = 3, expectedIndexes = List(4, 5, 3), expectedMoves = List(-1, -2))
           expectEntry(router, 3)
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           expectAllEntriesIntact(router, spy, fromIndex = 3)
         }
         .map(_ => succeed)
@@ -387,27 +370,23 @@ class RapidPressesSpec extends BrowserNavigationSpec {
 
   it("in a burst of mixed Back and Forward presses that are all prevented, gets fewer events than moves, undoes each to the app's entry, and keeps every entry intact") {
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     HistorySpy.useAsync { spy =>
       pushFiveEntriesAndGoBackToThree(router, spy)
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           spy.reset()
-          prevent = true
+          guard.answer = _ => Prevent
           recordBurst(router, spy) { mixedBurst(spy) }
         }
         .map { seen =>
-          expectPreventedBurst(seen, spy.moves, asked, presses = 5, appIndex = 3, expectedIndexes = List(2, 1, 2, 3, 5, 3), expectedMoves = List(1, 2, 1, -2))
+          expectPreventedBurst(seen, spy.moves, guard.asked, presses = 5, appIndex = 3, expectedIndexes = List(2, 1, 2, 3, 5, 3), expectedMoves = List(1, 2, 1, -2))
           expectEntry(router, 3)
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           expectAllEntriesIntact(router, spy, fromIndex = 3)
         }
         .map(_ => succeed)

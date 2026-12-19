@@ -2,7 +2,9 @@ package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.NavigationEvent
-import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Defer, Prevent}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
@@ -13,22 +15,23 @@ import org.scalajs.dom
   */
 class SupersedeSpec extends BrowserNavigationSpec {
 
+  /** Defers every Back, and allows everything else at once. */
+  private val deferBack: NavigationKind => Answer = {
+    case NavigationKind.Back => Defer
+    case _ => Allow
+  }
+
   it("lets a browser Back supersede a pending router navigation, and decides it on its own merits") {
 
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
     val entriesBefore = HistoryProbe.length
 
-    defer = true
+    guard.answer = _ => Defer
     router.pushState(TextPage("superseded")) // the guard for this one never answers
 
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -40,7 +43,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, TextPage("superseded"), NavigationKind.Push, "/app/test/superseded"),
@@ -58,10 +61,10 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .map { _ =>
           // Answering now answers the *Back*, not the navigation it replaced: the abandoned
           // `pushState` and its guard's subscription are gone.
-          val askedBeforeAnswer = asked
-          guardBus.emit(false)
+          val askedBeforeAnswer = guard.asked
+          guard.bus.emit(false)
           withClue("the answer must not make the router ask the guard again: ") {
-            asked shouldBe askedBeforeAnswer
+            guard.asked shouldBe askedBeforeAnswer
           }
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
           withClue("the superseded pushState must not have created an entry: ") {
@@ -71,10 +74,10 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .map { _ =>
           // And the router carries on from where the Back left it, not from the index the
           // abandoned navigation was aiming at.
-          defer = false
-          val askedBeforePush = asked
+          guard.answer = _ => Allow
+          val askedBeforePush = guard.asked
           router.pushState(TextPage("after"))
-          asked.drop(askedBeforePush.size) shouldBe List(
+          guard.asked.drop(askedBeforePush.size) shouldBe List(
             NavigationEvent[AppPage](LoginPage, TextPage("after"), NavigationKind.Push, "/app/test/after")
           )
           expectCurrent(router, TextPage("after"), "/app/test/after", navigationIndex = 2)
@@ -84,26 +87,21 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
   it("lets a router navigation supersede a pending browser Back, building on where the browser is") {
 
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
     val entriesBefore = HistoryProbe.length
 
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() } // pending: neither undone nor committed
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
@@ -117,11 +115,11 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
           // The app now navigates — a redirect, a click on a link still on screen. It supersedes
           // the Back, and is allowed.
-          defer = false
+          guard.answer = _ => Allow
           router.pushState(LibraryPage(100))
 
           // The app is still on SignupPage: the Back was never allowed.
-          asked.drop(3) shouldBe List(
+          guard.asked.drop(3) shouldBe List(
             NavigationEvent[AppPage](SignupPage, LibraryPage(100), NavigationKind.Push, "/app/library/100")
           )
           withClue("superseding must not move the browser back first: ") {
@@ -139,7 +137,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           // The stack this leaves is coherent: Back from here lands on the entry the superseded
           // Back had moved to, and is recognized as a Back.
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(4) shouldBe List(
+            guard.asked.drop(4) shouldBe List(
               NavigationEvent[AppPage](LibraryPage(100), LoginPage, NavigationKind.Back, "/hello/login")
             )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -156,17 +154,13 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // one entry from the app, because the Back this navigation superseded moved it there and was
     // never undone. Undoing a refused navigation can not mean inverting that navigation; it means
     // putting the browser back where the app is.
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var prevent = false
-    val router = makeRouter(preventNavigation = { _ =>
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -174,8 +168,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           dom.window.location.href shouldBe (origin + "/hello/login")
 
-          defer = false
-          prevent = true
+          guard.answer = _ => Prevent
           // Refusing this one must move the browser forward again, even though the refused
           // navigation never touched history itself. Hence a popstate to wait for.
           HistoryProbe.afterPopStates(1) { router.pushState(LibraryPage(100)) }.map { _ =>
@@ -187,7 +180,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           // Nothing is wedged: a Back now behaves completely normally again.
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -200,24 +193,19 @@ class SupersedeSpec extends BrowserNavigationSpec {
   it("if pushState throws after the push superseded a pending Back, reports the error, and brings the browser back to the app's entry") {
 
     // As if the guard prevented the push: the browser is on the Back's entry, so we undo that.
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer && ev.kind == NavigationKind.Back) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     val entriesBefore = HistoryProbe.length
-    defer = true
+    guard.answer = deferBack
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() } // pending
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           HistoryProbe.afterPopStates(1) {
             withThrowingHistoryMethod("pushState") {
               router.pushState(LibraryPage(100))
@@ -225,7 +213,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }
         }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](SignupPage, LibraryPage(100), NavigationKind.Push, "/app/library/100")
           )
           takeUnhandledErrors().map(_.getMessage) shouldBe List("Test pushState failed")
@@ -235,12 +223,12 @@ class SupersedeSpec extends BrowserNavigationSpec {
           HistoryProbe.length shouldBe entriesBefore
 
           withClue("the superseded Back's late answer is ignored: ") {
-            guardBus.emit(false)
+            guard.bus.emit(false)
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
           }
         }
         .flatMap { _ =>
-          defer = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -257,12 +245,8 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // rather than be rejected outright: rejecting it would undo it on the spot, moving the
     // browser back to where it started, so answering the first would render an entry the browser
     // is no longer on — desynchronizing page, URL and index.
-    val guardBus = new EventBus[Boolean]
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (ev.kind == NavigationKind.Back) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(deferBack)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -278,7 +262,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           withClue("neither Back was refused, so neither may have been undone: ") {
             spy.moves shouldBe Nil
           }
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, TextPage("c"), NavigationKind.Push, "/app/test/c"),
@@ -292,12 +276,12 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
           // One answer resolves the navigation actually outstanding — the second Back — and the
           // app lands where the browser really is, not one entry behind it.
-          val askedBeforeAnswer = asked
-          guardBus.emit(false)
+          val askedBeforeAnswer = guard.asked
+          guard.bus.emit(false)
 
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
           withClue("the answer must not make the router ask the guard again: ") {
-            asked shouldBe askedBeforeAnswer
+            guard.asked shouldBe askedBeforeAnswer
           }
         }
     }
@@ -311,12 +295,8 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // guard, and this one is. Measuring the undo from the app's entry would make the router go one
     // entry short, land somewhere it does not recognize, and re-ask the guard about an entry it is
     // only passing through.
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var prevent = false
-    val router = makeRouter(preventNavigation = { _ =>
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -328,7 +308,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
         }
         .flatMap { _ =>
-          defer = true
+          guard.answer = _ => Defer
           // The Forward moves the browser to index 2 and stops there, unanswered.
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
             dom.window.location.href shouldBe (origin + "/signup/test")
@@ -336,8 +316,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          defer = false
-          prevent = true
+          guard.answer = _ => Prevent
           spy.reset()
           // Now the hash changes — an in-page anchor, a manual edit of the URL. It supersedes the
           // Forward, and is refused. Getting home is two entries back: the hash entry the browser
@@ -358,29 +337,22 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // `#anchor` (here: sets `location.hash`). The browser adds the hash entry at index 2, and
     // deletes the entries after index 1, including the app's entry. There's no entry to undo
     // to, so the router writes the app's entry into the hash entry.
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     router.pushState(TextPage("three")) // index 3
     val entriesBefore = HistoryProbe.length
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserGo(-2) } // pending
         .flatMap { _ =>
-          defer = false
-          prevent = true
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStates(1) { dom.window.location.hash = "#section" }.map { _ =>
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
               NavigationEvent[AppPage](SignupPage, TextPage("three"), NavigationKind.Push, "/app/test/three"),
@@ -396,14 +368,14 @@ class SupersedeSpec extends BrowserNavigationSpec {
             }
 
             // Not stuck waiting for an undo that would never land.
-            prevent = false
+            guard.answer = _ => Allow
             router.pushState(SignupPage)
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 3)
           }
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(6) shouldBe List(
+            guard.asked.drop(6) shouldBe List(
               NavigationEvent[AppPage](SignupPage, TextPage("three"), NavigationKind.Back, "/app/test/three")
             )
             expectCurrent(router, TextPage("three"), "/app/test/three", navigationIndex = 2)
@@ -417,33 +389,26 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
     // Like the test above, but the browser can't write the app's page and URL into the hash
     // entry. The app stays on its page, and later navigations count from the hash entry.
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     router.pushState(TextPage("three")) // index 3
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserGo(-2) } // pending
         .flatMap { _ =>
-          defer = false
-          prevent = true
-          asked = Nil
+          guard.answer = _ => Prevent
+          guard.asked = Nil
           withThrowingHistoryMethodAsync("replaceState") {
             HistoryProbe.afterPopStates(1) { dom.window.location.hash = "#section" }
           }
         }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](TextPage("three"), LoginPage, NavigationKind.HashChange, "/hello/login#section")
           )
           withClue("both writes failed: saving the hash entry's index when it arrived, and writing the app's entry into it: ") {
@@ -465,13 +430,13 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }
 
           // A push counts from the hash entry (index 2), and saves its index in it first.
-          prevent = false
+          guard.answer = _ => Allow
           router.pushState(SignupPage)
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 3)
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login#section")
             )
             expectCurrent(router, LoginPage, "/hello/login#section", navigationIndex = 2)
@@ -485,28 +450,21 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
     // Like the test above, but the user goes back just 1 entry, so the hash entry takes the app's
     // index. Going back to that index would do nothing, and leave the browser on the hash URL.
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     val entriesBefore = HistoryProbe.length
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() } // pending
         .flatMap { _ =>
-          defer = false
-          prevent = true
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStates(1) { dom.window.location.hash = "#section" }.map { _ =>
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
@@ -518,14 +476,14 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
           }
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(4) shouldBe List(
+            guard.asked.drop(4) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
@@ -539,27 +497,21 @@ class SupersedeSpec extends BrowserNavigationSpec {
   }
 
   it("when a hash change deletes the app's entry and the guard allows it, commits it, and later undoes with `history.go` again") {
-    var prevent = false
-    var defer = false
-    val guardBus = new EventBus[Boolean]
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     router.pushState(TextPage("three")) // index 3
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserGo(-2) } // pending
         .flatMap { _ =>
-          defer = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { dom.window.location.hash = "#section" }.map { _ =>
-            asked.drop(4) shouldBe List(
+            guard.asked.drop(4) shouldBe List(
               NavigationEvent[AppPage](TextPage("three"), LoginPage, NavigationKind.HashChange, "/hello/login#section")
             )
             expectCurrent(router, LoginPage, "/hello/login#section", navigationIndex = 2)
@@ -568,9 +520,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           // The app's entry exists again, so a prevented Back is undone as usual.
-          prevent = true
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStates(2) { spy.browserBack() }.map { _ =>
-            asked.drop(5) shouldBe List(
+            guard.asked.drop(5) shouldBe List(
               NavigationEvent[AppPage](LoginPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             spy.moves shouldBe List(1)
@@ -590,18 +542,13 @@ class SupersedeSpec extends BrowserNavigationSpec {
     //   0: Home, 1: Login, 2: TextPage("three"), 3: Signup#section
     // instead of the original 0: Home, 1: Login, 2: Signup, 3: TextPage("three").
     // This test pins the whole resulting history, so that it doesn't get worse.
-    val guardBus = new EventBus[Boolean]
-    var asked = List.empty[NavigationEvent[AppPage]]
-    var defer = false
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     router.pushState(TextPage("three")) // index 3
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -613,8 +560,8 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           // Back to index 2, which supersedes the hash change. The guard prevents it.
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            guardBus.emit(true)
-            asked.drop(3) shouldBe List(
+            guard.bus.emit(true)
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](TextPage("three"), SignupPage, NavigationKind.Back, "/signup/test"),
               NavigationEvent[AppPage](TextPage("three"), SignupPage, NavigationKind.HashChange, "/signup/test#section"),
               NavigationEvent[AppPage](TextPage("three"), SignupPage, NavigationKind.Back, "/signup/test")
@@ -626,9 +573,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           // The hash entry is still after the rewritten entry. It has the index saved when it
           // arrived, so going to it is a Forward.
-          defer = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(6) shouldBe List(
+            guard.asked.drop(6) shouldBe List(
               NavigationEvent[AppPage](TextPage("three"), SignupPage, NavigationKind.Forward, "/signup/test#section")
             )
             expectCurrent(router, SignupPage, "/signup/test#section", navigationIndex = 3)
@@ -639,7 +586,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           // Back from the hash entry lands on the rewritten entry: the app's old page, not
           // Signup. The plain Signup entry is gone.
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(7) shouldBe List(
+            guard.asked.drop(7) shouldBe List(
               NavigationEvent[AppPage](SignupPage, TextPage("three"), NavigationKind.Back, "/app/test/three")
             )
             expectCurrent(router, TextPage("three"), "/app/test/three", navigationIndex = 2)
@@ -649,7 +596,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           // The entries before it are untouched.
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(8) shouldBe List(
+            guard.asked.drop(8) shouldBe List(
               NavigationEvent[AppPage](TextPage("three"), LoginPage, NavigationKind.Back, "/hello/login")
             )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -660,18 +607,12 @@ class SupersedeSpec extends BrowserNavigationSpec {
   }
 
   it("saves the index of a hash change entry that a push superseded, so that Back to it is a Back") {
-    var prevent = false
-    var defer = false
-    val guardBus = new EventBus[Boolean]
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
-    defer = true
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -679,9 +620,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .map { _ =>
           // The push supersedes the hash change, and is allowed. The browser is on the hash
           // entry, so the push goes after it.
-          defer = false
+          guard.answer = _ => Allow
           router.pushState(TextPage("three"))
-          asked.drop(2) shouldBe List(
+          guard.asked.drop(2) shouldBe List(
             NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.HashChange, "/signup/test#section"),
             NavigationEvent[AppPage](SignupPage, TextPage("three"), NavigationKind.Push, "/app/test/three")
           )
@@ -689,9 +630,9 @@ class SupersedeSpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           // Back to the hash entry is a Back to index 3, so a prevented one is undone with +1.
-          prevent = true
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStates(2) { spy.browserBack() }.map { _ =>
-            asked.drop(4) shouldBe List(
+            guard.asked.drop(4) shouldBe List(
               NavigationEvent[AppPage](TextPage("three"), SignupPage, NavigationKind.Back, "/signup/test#section")
             )
             spy.moves shouldBe List(1)
@@ -700,7 +641,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           // An allowed Back commits the hash entry with its index.
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             spy.moves shouldBe Nil
@@ -765,16 +706,13 @@ class SupersedeSpec extends BrowserNavigationSpec {
 
   it("does not undo twice when it prevents another navigation before its first undo lands") {
 
-    val backGuardBus = new EventBus[Boolean]
-    var deferBack = false
-    var preventPush = false
-    val router = makeRouter(preventNavigation = { ev =>
-      if (ev.kind == NavigationKind.Back && deferBack) {
-        backGuardBus.events
-      } else {
-        EventStream.fromValue(ev.kind == NavigationKind.Push && preventPush)
-      }
-    })
+    val deferBackPreventPush: NavigationKind => Answer = {
+      case NavigationKind.Back => Defer
+      case NavigationKind.Push => Prevent
+      case _ => Allow
+    }
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -787,16 +725,16 @@ class SupersedeSpec extends BrowserNavigationSpec {
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
         }
         .flatMap { _ =>
-          deferBack = true
+          guard.answer = deferBack
           HistoryProbe.afterPopStates(1) { spy.browserBack() } // pending
         }
         .flatMap { _ =>
           // We prevent the Back, and then a push, before the undo of the Back lands. The push
           // added no entry, and the undo already on its way takes the browser home, so there
           // is nothing more to undo.
-          preventPush = true
+          guard.answer = deferBackPreventPush
           HistoryProbe.afterPopStates(1) {
-            backGuardBus.emit(true)
+            guard.bus.emit(true)
             router.pushState(LibraryPage(100))
           }.map { _ =>
             spy.moves shouldBe List(1)
@@ -814,22 +752,23 @@ class SupersedeSpec extends BrowserNavigationSpec {
       // HistoryEventsSpec). Here the hash change also deletes the go's target, the app's entry.
       // The hash change's own popstate ends `undoInFlight`, so a later push doesn't wait for an
       // undo that will never land.
-      val backGuardBus = new EventBus[Boolean]
-      var deferBack = false
-      var asked = List.empty[NavigationEvent[AppPage]]
-      val router = makeRouter(preventNavigation = { ev =>
-        asked = asked :+ ev
-        if (ev.kind == NavigationKind.Back && deferBack) {
-          backGuardBus.events
-        } else {
-          EventStream.fromValue(ev.kind == NavigationKind.HashChange && preventHash)
-        }
-      })
+      val hashChangeAnswer = if (preventHash) Prevent else Allow
+      val answerHashChange: NavigationKind => Answer = {
+        case NavigationKind.HashChange => hashChangeAnswer
+        case _ => Allow
+      }
+      val deferBackAnswerHashChange: NavigationKind => Answer = {
+        case NavigationKind.Back => Defer
+        case NavigationKind.HashChange => hashChangeAnswer
+        case _ => Allow
+      }
+      val guard = new RecordingGuard(answerHashChange)
+      val router = makeRouter(preventNavigation = guard)
 
       router.pushState(LoginPage) // index 1
       router.pushState(SignupPage) // index 2
       router.pushState(TextPage("three")) // index 3
-      deferBack = true
+      guard.answer = deferBackAnswerHashChange
 
       HistorySpy.useAsync { spy =>
         HistoryProbe
@@ -839,11 +778,11 @@ class SupersedeSpec extends BrowserNavigationSpec {
             // clicks a `#link`: the hash entry takes index 2, after entry 1, and replaces entries
             // 2 and 3. The only popstate is the hash change's.
             HistoryProbe.afterPopStates(1) {
-              backGuardBus.emit(true)
+              guard.bus.emit(true)
               dom.window.location.hash = "#section"
             }.map { _ =>
               spy.moves shouldBe List(2)
-              asked.drop(3) shouldBe List(
+              guard.asked.drop(3) shouldBe List(
                 NavigationEvent[AppPage](TextPage("three"), LoginPage, NavigationKind.Back, "/hello/login"),
                 NavigationEvent[AppPage](TextPage("three"), LoginPage, NavigationKind.HashChange, "/hello/login#section")
               )
@@ -856,10 +795,10 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }
           .flatMap { _ =>
             // Nothing waits for the cancelled undo: the push commits right away.
-            deferBack = false
+            guard.answer = answerHashChange
             val fromPage = if (preventHash) TextPage("three") else LoginPage
             router.pushState(TextPage("after"))
-            asked.drop(5) shouldBe List(
+            guard.asked.drop(5) shouldBe List(
               NavigationEvent[AppPage](fromPage, TextPage("after"), NavigationKind.Push, "/app/test/after")
             )
             expectCurrent(router, TextPage("after"), "/app/test/after", navigationIndex = 3)
@@ -867,7 +806,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
             // Back from the pushed entry is the hash entry, with the app's entry written into it
             // if the guard prevented the hash change.
             HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-              asked.drop(6) shouldBe List(
+              guard.asked.drop(6) shouldBe List(
                 if (preventHash) {
                   NavigationEvent[AppPage](TextPage("after"), TextPage("three"), NavigationKind.Back, "/app/test/three")
                 } else {
@@ -891,27 +830,22 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // The app pushes before our undo of a prevented Back lands. If the router pushed right away,
     // the new entry would go after the Back's entry, replacing the app's entry, and Chrome would
     // drop our undo. So the push waits until the browser is back on the app's entry.
-    val backGuardBus = new EventBus[Boolean]
-    var deferBack = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (ev.kind == NavigationKind.Back && deferBack) backGuardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
-    deferBack = true
+    guard.answer = deferBack
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() } // pending
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           val lengthBefore = HistoryProbe.length
           HistoryProbe.afterPopStates(1) {
-            backGuardBus.emit(true)
+            guard.bus.emit(true)
             router.pushState(TextPage("x"))
             withClue("the allowed push waits for the undo: ") {
               router.currentPageSignal.now() shouldBe SignupPage
@@ -919,7 +853,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }.map { _ =>
             spy.moves shouldBe List(1)
             withClue("the guard is asked once, about the push: ") {
-              asked shouldBe List(
+              guard.asked shouldBe List(
                 NavigationEvent[AppPage](SignupPage, TextPage("x"), NavigationKind.Push, "/app/test/x")
               )
             }
@@ -930,7 +864,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           // Back from the new entry goes to the app's old entry, which is still there.
           spy.reset()
-          deferBack = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
             spy.moves shouldBe Nil
@@ -944,27 +878,22 @@ class SupersedeSpec extends BrowserNavigationSpec {
     // If the router replaced right away, it would write into the Back's entry, not the app's.
     // Then our undo would land on the app's old entry, and look like a Forward that the user
     // never made.
-    val backGuardBus = new EventBus[Boolean]
-    var deferBack = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (ev.kind == NavigationKind.Back && deferBack) backGuardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
-    deferBack = true
+    guard.answer = deferBack
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() } // pending
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           val lengthBefore = HistoryProbe.length
           HistoryProbe.afterPopStates(1) {
-            backGuardBus.emit(true)
+            guard.bus.emit(true)
             router.replaceState(TextPage("x"))
             withClue("the allowed replace waits for the undo: ") {
               router.currentPageSignal.now() shouldBe SignupPage
@@ -973,7 +902,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
           }.map { _ =>
             spy.moves shouldBe List(1)
             withClue("the guard is asked once, about the replace: ") {
-              asked shouldBe List(
+              guard.asked shouldBe List(
                 NavigationEvent[AppPage](SignupPage, TextPage("x"), NavigationKind.Replace, "/app/test/x")
               )
             }
@@ -984,7 +913,7 @@ class SupersedeSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           // The Back's entry was not touched.
           spy.reset()
-          deferBack = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
             spy.moves shouldBe Nil

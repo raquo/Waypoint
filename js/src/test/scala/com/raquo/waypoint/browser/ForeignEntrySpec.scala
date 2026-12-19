@@ -2,7 +2,8 @@ package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.{NavigationEvent, Router}
-import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Defer, Prevent}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
@@ -24,17 +25,13 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
   it("prevents a real hash change, undoes it by going back, and allows a later hash change") {
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
 
       // A hash change is not a navigation the router made: the browser appends a history entry
       // with a null state and fires a popstate for it, which is how the router recognizes it.
@@ -42,7 +39,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(2) { dom.window.location.hash = "#section" }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LibraryPage(700), NavigationKind.HashChange, "/app/library/700#section")
           )
           withClue("a prevented hash change must be undone by going one entry back: ") {
@@ -51,10 +48,10 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { dom.window.location.hash = "#section" }.map { _ =>
-            asked.drop(1) shouldBe List(
+            guard.asked.drop(1) shouldBe List(
               NavigationEvent[AppPage](LibraryPage(700), LibraryPage(700), NavigationKind.HashChange, "/app/library/700#section")
             )
             // An allowed hash change is committed by re-stamping the entry the browser created,
@@ -112,12 +109,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // E.g. a new version of the app changed how pages are serialized. The old entries still have
     // our index, so going to them is still a normal Back, but we get the page from the URL.
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -132,16 +125,16 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
           )
-          asked = Nil
-          prevent = true
+          guard.asked = Nil
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStates(2) { spy.browserBack() }.map { _ =>
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             withClue("a prevented Back must be undone by going one entry forward: ") {
@@ -152,10 +145,10 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
@@ -170,7 +163,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(1) { spy.browserForward() }
             .flatMap(_ => HistoryProbe.afterPopStates(1) { spy.browserBack() })
             .map { _ =>
-              asked.drop(2) shouldBe List(
+              guard.asked.drop(2) shouldBe List(
                 NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test"),
                 NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
               )
@@ -185,11 +178,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // E.g. an older version of the app saved the page in a format that the codec can still read.
     // Going Back to that entry saves the page in the current format. Here the "old format" is the
     // same JSON with extra spaces.
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false) // allow everything
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     // `scrollPosition` is not in the URL, only in the history state.
     val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
@@ -200,7 +190,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-        asked shouldBe List(
+        guard.asked shouldBe List(
           NavigationEvent[AppPage](LibraryPage(700), notePage, NavigationKind.Push, "/app/library/1/note/2"),
           NavigationEvent[AppPage](notePage, SignupPage, NavigationKind.Push, "/signup/test"),
           NavigationEvent[AppPage](SignupPage, notePage, NavigationKind.Back, "/app/library/1/note/2")
@@ -216,11 +206,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // Waypoint v9 saved just the serialized page, without our index. E.g. the user had the old
     // version of the app open, then reloaded the page after a deploy, then went Back.
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false) // allow everything
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     // `scrollPosition` is not in the URL, only in the history state.
     val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
@@ -231,7 +218,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
         withClue("without our index, we can't tell this is a Back, so we don't ask the guard: ") {
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), notePage, NavigationKind.Push, "/app/library/1/note/2"),
             NavigationEvent[AppPage](notePage, SignupPage, NavigationKind.Push, "/signup/test")
           )
@@ -248,11 +235,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // E.g. another library called `history.replaceState({...history.state, foo: 1})`. Waypoint
     // owns `history.state`, so it doesn't keep such fields when it saves the entry again.
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false) // allow everything
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     // `scrollPosition` is not in the URL, only in the history state.
     val notePage = NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)
@@ -266,7 +250,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-        asked shouldBe List(
+        guard.asked shouldBe List(
           NavigationEvent[AppPage](LibraryPage(700), notePage, NavigationKind.Push, "/app/library/1/note/2"),
           NavigationEvent[AppPage](notePage, SignupPage, NavigationKind.Push, "/signup/test"),
           NavigationEvent[AppPage](SignupPage, notePage, NavigationKind.Back, "/app/library/1/note/2")
@@ -281,11 +265,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
   it("on Back to an entry whose saved page is not a string, keeps its index, reports it, and gets the page from the URL") {
 
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false) // allow everything
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(NotePage(libraryId = 1, noteId = 2, scrollPosition = 5)) // index 1
     dom.window.history.replaceState(
@@ -298,7 +279,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
         withClue("the entry still has our index, so this is a Back: ") {
-          asked.drop(2) shouldBe List(
+          guard.asked.drop(2) shouldBe List(
             NavigationEvent[AppPage](SignupPage, NotePage(1, 2, 0), NavigationKind.Back, "/app/library/1/note/2")
           )
         }
@@ -392,17 +373,13 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // We don't undo a move to an entry we have no page for (see README, "Failing to Match
     // Routes"): with a `routeFallback` that throws, the user could then never go Back past it.
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    }) // the default routeFallback throws
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // the default routeFallback throws
 
     HistorySpy.useAsync { spy =>
       withEntryWithoutPage(router, spy)
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectNoPageErrors()
             withClue("the app stays on its page, but the browser stays on the entry: ") {
@@ -410,7 +387,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
               dom.window.location.href shouldBe (origin + "/nope/not-a-route")
             }
             withClue("there's no page to ask the guard about: ") {
-              asked shouldBe Nil
+              guard.asked shouldBe Nil
             }
             spy.moves shouldBe Nil
           }
@@ -418,9 +395,9 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           // Back again is a move from the app's page, two entries back. If the guard prevents
           // it, the undo takes the browser back to the app's entry, past the one without a page.
-          prevent = true
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStates(2) { spy.browserBack() }.map { _ =>
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             spy.moves shouldBe List(2)
@@ -429,7 +406,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectNoPageErrors()
@@ -438,7 +415,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(1) shouldBe List(
+            guard.asked.drop(1) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -450,12 +427,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
   it("is back in sync when the user goes Forward from an entry it can't route to the app's entry") {
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    }) // the default routeFallback throws
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // the default routeFallback throws
 
     HistorySpy.useAsync { spy =>
       withEntryWithoutPage(router, spy)
@@ -465,19 +438,19 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
             withClue("landing on the app's entry is not a navigation: ") {
-              asked shouldBe Nil
+              guard.asked shouldBe Nil
             }
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 3)
             takeUnhandledErrors() shouldBe Nil
 
             // The router knows the browser is on the app's entry again, so a prevented push
             // has nothing to undo.
-            prevent = true
+            guard.answer = _ => Prevent
             router.pushState(TextPage("prevented"))
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, TextPage("prevented"), NavigationKind.Push, "/app/test/prevented")
             )
             spy.moves shouldBe Nil
@@ -491,26 +464,23 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // What the README recommends: a `routeFallback` that returns a "not found" page instead of
     // throwing. Then the app and the URL always match.
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false)
-      },
+      preventNavigation = guard,
       routeFallback = _ => TextPage("not found")
     )
 
     HistorySpy.useAsync { spy =>
       withEntryWithoutPage(router, spy)
         .flatMap { _ =>
-          asked = Nil
+          guard.asked = Nil
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             withClue("only the decode error, the URL is handled by routeFallback: ") {
               takeUnhandledErrors().map(_.getMessage) shouldBe List(
                 """[Waypoint] Unable to deserialize history state: {"waypoint":{"index":2,"page":"{not a page"}}"""
               )
             }
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, TextPage("not found"), NavigationKind.Back, "/nope/not-a-route")
             )
             // The fallback page is saved in the entry, replacing the page that failed to decode.
@@ -561,21 +531,16 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // The user went somewhere while the guard was deciding, so the pending navigation must not
     // commit, even though the app can't follow the user there.
-    val guardBus = new EventBus[Boolean]
-    var deferGuard = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (deferGuard) guardBus.events else EventStream.fromValue(false)
-    }) // the default routeFallback throws
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // the default routeFallback throws
 
     HistorySpy.useAsync { spy =>
       withEntryWithoutPage(router, spy)
         .flatMap { _ =>
-          deferGuard = true
-          asked = Nil
+          guard.answer = _ => Defer
+          guard.asked = Nil
           router.pushState(TextPage("pending"))
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](SignupPage, TextPage("pending"), NavigationKind.Push, "/app/test/pending")
           )
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
@@ -583,18 +548,18 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .map { _ =>
           expectNoPageErrors()
           withClue("the guard must not be asked about an entry the app can't route: ") {
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, TextPage("pending"), NavigationKind.Push, "/app/test/pending")
             )
           }
 
           // The pending push's late answer must be ignored.
-          guardBus.emit(false)
+          guard.bus.emit(false)
           router.currentPageSignal.now() shouldBe SignupPage
           dom.window.location.href shouldBe (origin + "/nope/not-a-route")
           spy.moves shouldBe Nil
 
-          deferGuard = false
+          guard.answer = _ => Allow
           router.pushState(TextPage("after"))
           withClue("the push follows the entry the browser is on (index 2): ") {
             expectCurrent(router, TextPage("after"), "/app/test/after", navigationIndex = 3)
@@ -641,13 +606,9 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     // If we did not save our state in the fallback page's entry, going Back to it would look
     // like a new hash change entry, i.e. a step forward.
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(prevent)
-      },
+      preventNavigation = guard,
       routeFallback = _ => HomePage,
       initialRelativeUrl = "/nope/not-a-route"
     )
@@ -657,11 +618,11 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     router.pushState(LoginPage) // index 1
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
       HistoryProbe
         .afterPopStates(2) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](HomePage, LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, HomePage, NavigationKind.Back, "/nope/not-a-route")
           )
@@ -671,10 +632,10 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(2) shouldBe List(
+            guard.asked.drop(2) shouldBe List(
               NavigationEvent[AppPage](LoginPage, HomePage, NavigationKind.Back, "/nope/not-a-route")
             )
             expectCurrent(router, HomePage, "/nope/not-a-route", navigationIndex = 0)
@@ -682,7 +643,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](HomePage, LoginPage, NavigationKind.Forward, "/hello/login")
             )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -700,19 +661,15 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // doesn't ask the guard.
     dom.window.history.pushState(serializePage(TextPage("foreign")), "", "/app/test/foreign") // old format
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    }) // index 0, after the entry above
-    prevent = true // From now on, the guard says no to everything it's asked about.
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // index 0, after the entry above
+    guard.answer = _ => Prevent // From now on, the guard says no to everything it's asked about.
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe Nil
+          guard.asked shouldBe Nil
           withClue("onto: the page comes from the entry, which is saved again, without an index: ") {
             expectCurrent(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
           }
@@ -720,7 +677,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
             withClue("off: the router is on an entry with our index again: ") {
               expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
             }
@@ -729,7 +686,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
             expectCurrent(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
           }
         }
@@ -737,20 +694,20 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           // A hash change from an entry without our index: the router doesn't know the new
           // entry's index either.
           HistoryProbe.afterPopStates(1) { dom.window.location.hash = "#section" }.map { _ =>
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
             expectCurrent(router, TextPage("foreign"), "/app/test/foreign#section", navigationIndex = null)
             spy.moves shouldBe Nil
           }
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
             expectCurrent(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
             spy.moves shouldBe Nil
 
             withClue("the guard is still asked about the app's own navigations: ") {
               router.pushState(LoginPage)
-              asked shouldBe List(
+              guard.asked shouldBe List(
                 NavigationEvent[AppPage](TextPage("foreign"), LoginPage, NavigationKind.Push, "/hello/login")
               )
               expectCurrent(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
@@ -765,11 +722,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     dom.window.history.pushState(serializePage(LoginPage), "", "/hello/login") // old format
 
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false) // allow everything
-    }) // index 0, after the entry above
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // index 0, after the entry above
     router.pushState(SignupPage) // index 1
 
     HistorySpy.useAsync { spy =>
@@ -778,7 +732,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
         .map { _ =>
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = null)
           router.replaceState(TextPage("replaced"))
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LibraryPage(700), NavigationKind.Back, "/app/library/700"),
             NavigationEvent[AppPage](LoginPage, TextPage("replaced"), NavigationKind.Replace, "/app/test/replaced")
@@ -800,12 +754,8 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
 
     dom.window.history.pushState(serializePage(TextPage("foreign")), "", "/app/test/foreign") // old format
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    }) // index 0, after the entry above
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // index 0, after the entry above
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
@@ -817,7 +767,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(3) { spy.browserForward(); spy.browserForward(); spy.browserForward() }
         }
         .map { _ =>
-          asked.drop(2) shouldBe List(
+          guard.asked.drop(2) shouldBe List(
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, LibraryPage(700), NavigationKind.Back, "/app/library/700"),
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Forward, "/hello/login"),
@@ -827,9 +777,9 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
           spy.moves shouldBe Nil
         }
         .flatMap { _ =>
-          prevent = true
+          guard.answer = _ => Prevent
           HistoryProbe.afterPopStatesSettle() { spy.browserBack() }.map { _ =>
-            asked.drop(6) shouldBe List(
+            guard.asked.drop(6) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             withClue("a prevented Back must be undone by going one entry forward: ") {
@@ -851,14 +801,10 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // A page saved by Waypoint v9, at a URL that no longer has a route, that no longer decodes.
     dom.window.history.pushState("{not a page", "", "/nope/not-a-route")
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev => // the default routeFallback throws
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    }) // index 0, after the entry above
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard) // index 0, after the entry above. The default routeFallback throws.
     router.pushState(LoginPage) // index 1
-    asked = Nil
+    guard.asked = Nil
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
@@ -869,17 +815,17 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
             s"Test router has no route for URL: $origin/nope/not-a-route"
           )
           withClue("a move onto an entry without our index doesn't ask the guard: ") {
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
           }
           withClue("the app could not follow, so it stays where it was: ") {
             router.currentPageSignal.now() shouldBe LoginPage
           }
-          prevent = true // From now on, the guard says no to everything it's asked about.
+          guard.answer = _ => Prevent // From now on, the guard says no to everything it's asked about.
           HistoryProbe.afterPopStates(2) { spy.browserForward() }
         }
         .map { _ =>
           withClue("compared with the app's entry, this is a Back: ") {
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](LoginPage, LibraryPage(700), NavigationKind.Back, "/app/library/700")
             )
           }

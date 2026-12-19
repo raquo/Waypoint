@@ -1,8 +1,8 @@
 package com.raquo.waypoint.browser
 
-import com.raquo.laminar.api.L._
 import com.raquo.waypoint.NavigationEvent
-import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Defer, Prevent}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
@@ -23,24 +23,19 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
 
   it("saves the index of a hash change entry whose navigation was superseded, so that a later jump onto it gets that index") {
 
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
-    asked = Nil
-    defer = true
+    guard.asked = Nil
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { dom.window.location.hash = "#section" } // index 3, pending
         .flatMap { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.HashChange, "/signup/test#section")
           )
           withClue("the index is saved as soon as the entry arrives: ") {
@@ -53,9 +48,9 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
         .flatMap { _ =>
-          asked.drop(1) shouldBe Nil
+          guard.asked.drop(1) shouldBe Nil
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-          defer = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
         .flatMap { _ =>
@@ -64,7 +59,7 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(1) { spy.browserGo(2) }
         }
         .flatMap { _ =>
-          asked.drop(1) shouldBe List(
+          guard.asked.drop(1) shouldBe List(
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test#section")
           )
@@ -73,7 +68,7 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
         }
         .map { _ =>
           withClue("Back from the hash entry is a navigation to index 2: ") {
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.Back, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -85,28 +80,24 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
 
   it("saves the index of a hash change entry whose navigation was prevented, so that a later jump onto it gets that index") {
 
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
-    asked = Nil
+    guard.asked = Nil
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
       HistoryProbe
         .afterPopStates(2) { dom.window.location.hash = "#section" } // index 3, prevented and undone
         .flatMap { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.HashChange, "/signup/test#section")
           )
           spy.moves shouldBe List(-1)
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
@@ -115,7 +106,7 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(1) { spy.browserGo(2) } // onto the hash entry
         }
         .flatMap { _ =>
-          asked.drop(1) shouldBe List(
+          guard.asked.drop(1) shouldBe List(
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test#section")
           )
@@ -123,7 +114,7 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
         .map { _ =>
-          asked.drop(3) shouldBe List(
+          guard.asked.drop(3) shouldBe List(
             NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.Back, "/signup/test")
           )
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -211,28 +202,23 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
   }
 
   it("asks the guard about a move onto a hash entry that took the app's index after the browser deleted the app's entry, and commits it if allowed") {
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
     HistorySpy.useAsync { spy =>
-      defer = true
-      onHashEntryWithAppIndex(router, spy, () => asked)
+      guard.answer = _ => Defer
+      onHashEntryWithAppIndex(router, spy, () => guard.asked)
         .flatMap { _ =>
-          guardBus.emit(false)
+          guard.bus.emit(false)
           expectCurrent(router, LoginPage, "/hello/login#section", navigationIndex = 2)
-          defer = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
         .map { _ =>
-          asked.drop(6) shouldBe List(
+          guard.asked.drop(6) shouldBe List(
             NavigationEvent[AppPage](LoginPage, LoginPage, NavigationKind.Back, "/hello/login")
           )
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -242,31 +228,26 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
   }
 
   it("asks the guard about a move onto a hash entry that took the app's index after the browser deleted the app's entry, and writes the app's entry there if prevented") {
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
 
     HistorySpy.useAsync { spy =>
-      defer = true
-      onHashEntryWithAppIndex(router, spy, () => asked)
+      guard.answer = _ => Defer
+      onHashEntryWithAppIndex(router, spy, () => guard.asked)
         .flatMap { _ =>
-          guardBus.emit(true)
+          guard.bus.emit(true)
           withClue("the app's entry is gone, so its page and URL are written into the hash entry: ") {
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
           }
           spy.moves shouldBe Nil
-          defer = false
+          guard.answer = _ => Allow
           HistoryProbe.afterPopStates(1) { spy.browserBack() }
         }
         .map { _ =>
-          asked.drop(6) shouldBe List(
+          guard.asked.drop(6) shouldBe List(
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
           )
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -278,30 +259,23 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
   it("on reload on a hash change entry whose navigation was pending, keeps the index saved in it") {
 
     val firstPageOwner = newOwner()
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    val first = makeRouter(
-      owner = firstPageOwner,
-      preventNavigation = _ => if (defer) guardBus.events else EventStream.fromValue(false)
-    )
+    val firstGuard = new RecordingGuard(_ => Allow)
+    val first = makeRouter(owner = firstPageOwner, preventNavigation = firstGuard)
     first.pushState(LoginPage) // index 1
     first.pushState(SignupPage) // index 2
-    defer = true
+    firstGuard.answer = _ => Defer
 
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { dom.window.location.hash = "#section" } // index 3, pending
         .flatMap { _ =>
           firstPageOwner.killSubscriptions()
-          val router = reloadRouter(preventNavigation = { ev =>
-            asked = asked :+ ev
-            EventStream.fromValue(false)
-          })
+          val router = reloadRouter(preventNavigation = guard)
           expectCurrent(router, SignupPage, "/signup/test#section", navigationIndex = 3)
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.Back, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -340,19 +314,13 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
 
   it("if saving the index of a new hash change entry throws, reports the error, and a push over it saves the index") {
 
-    val guardBus = new EventBus[Boolean]
-    var defer = false
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      if (defer) guardBus.events else EventStream.fromValue(prevent)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
-    asked = Nil
-    defer = true
+    guard.asked = Nil
+    guard.answer = _ => Defer
 
     HistorySpy.useAsync { spy =>
       withThrowingHistoryMethodAsync("replaceState") {
@@ -362,14 +330,14 @@ class UncommittedHashEntrySpec extends BrowserNavigationSpec {
         HistoryProbe.stateJson shouldBe "null"
 
         // The push supersedes the hash change, and saves the hash entry's index before it pushes.
-        defer = false
+        guard.answer = _ => Allow
         router.pushState(TextPage("four"))
         expectCurrent(router, TextPage("four"), "/app/test/four", navigationIndex = 4)
 
-        prevent = true
+        guard.answer = _ => Prevent
         HistoryProbe.afterPopStates(2) { spy.browserBack() }
       }.map { _ =>
-        asked shouldBe List(
+        guard.asked shouldBe List(
           NavigationEvent[AppPage](SignupPage, SignupPage, NavigationKind.HashChange, "/signup/test#section"),
           NavigationEvent[AppPage](SignupPage, TextPage("four"), NavigationKind.Push, "/app/test/four"),
           NavigationEvent[AppPage](TextPage("four"), SignupPage, NavigationKind.Back, "/signup/test#section")

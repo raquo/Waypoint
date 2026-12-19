@@ -2,7 +2,8 @@ package com.raquo.waypoint
 
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.fixtures.AppPage._
-import com.raquo.waypoint.fixtures.{AppPage, FreshHistorySpec, HistoryProbe}
+import com.raquo.waypoint.fixtures.{AppPage, FreshHistorySpec, HistoryProbe, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Defer, Prevent}
 import com.raquo.waypoint.navigation.NavigationKind
 
 import org.scalajs.dom
@@ -130,9 +131,10 @@ class RouterSpec extends FreshHistorySpec {
   it("gets the page title only for navigations that the guard allows") {
 
     var titlesAsked = List.empty[AppPage]
-    var prevent = true
+    val guard = new RecordingGuard(_ => Allow)
+    guard.answer = _ => Prevent
     val router = makeRouter(
-      preventNavigation = _ => EventStream.fromValue(prevent),
+      preventNavigation = guard,
       getPageTitle = { page =>
         titlesAsked = titlesAsked :+ page
         if (page == LoginPage) {
@@ -153,7 +155,7 @@ class RouterSpec extends FreshHistorySpec {
     }
     expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
 
-    prevent = false
+    guard.answer = _ => Allow
     router.pushState(LoginPage)
     titlesAsked shouldBe List(LoginPage)
     takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LoginPage")
@@ -243,12 +245,9 @@ class RouterSpec extends FreshHistorySpec {
 
   it("lets a navigation requested while a guard is pending supersede the pending one") {
 
-    val guardBus = new EventBus[Boolean]
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      guardBus.events
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    guard.answer = _ => Defer
+    val router = makeRouter(preventNavigation = guard)
 
     val entriesBefore = HistoryProbe.length
 
@@ -261,19 +260,19 @@ class RouterSpec extends FreshHistorySpec {
     router.pushState(LibraryPage(100))
 
     // None of them was committed, so each one is a move away from the same page.
-    asked shouldBe List(
+    guard.asked shouldBe List(
       NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
       NavigationEvent[AppPage](LibraryPage(700), SignupPage, NavigationKind.Push, "/signup/test"),
       NavigationEvent[AppPage](LibraryPage(700), TextPage("superseded"), NavigationKind.Replace, "/app/test/superseded"),
       NavigationEvent[AppPage](LibraryPage(700), LibraryPage(100), NavigationKind.Push, "/app/library/100")
     )
-    val askedBeforeAnswer = asked
+    val askedBeforeAnswer = guard.asked
 
     // Superseding a navigation is not the same as performing it: nothing has been committed.
     expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
     HistoryProbe.length shouldBe entriesBefore
 
-    guardBus.emit(false) // allow
+    guard.bus.emit(false) // allow
 
     // Only the last request survives to be acted on. The three it superseded leave no trace at
     // all — not one extra history entry between them, not a consumed index, and not the
@@ -282,16 +281,16 @@ class RouterSpec extends FreshHistorySpec {
     HistoryProbe.length shouldBe (entriesBefore + 1)
 
     // The answer didn't make the router ask the guard again.
-    asked shouldBe askedBeforeAnswer
+    guard.asked shouldBe askedBeforeAnswer
 
     // And the router is not left pending: the next navigation goes through the guard as usual.
     router.pushState(SignupPage)
-    asked.drop(askedBeforeAnswer.size) shouldBe List(
+    guard.asked.drop(askedBeforeAnswer.size) shouldBe List(
       NavigationEvent[AppPage](LibraryPage(100), SignupPage, NavigationKind.Push, "/signup/test")
     )
     expectCurrent(router, LibraryPage(100), "/app/library/100", navigationIndex = 1)
 
-    guardBus.emit(false)
+    guard.bus.emit(false)
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
   }
 
@@ -564,14 +563,11 @@ class RouterSpec extends FreshHistorySpec {
 
     // The browser is on the initial entry whether or not we could write our state in it, so the
     // app starts on its page, like a Back / Forward whose write fails.
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = withThrowingHistoryMethod("replaceState") {
       makeRouter(
         initialRelativeUrl = "/hello/login",
-        preventNavigation = { ev =>
-          asked = asked :+ ev
-          EventStream.fromValue(false)
-        }
+        preventNavigation = guard
       )
     }
     takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
@@ -584,7 +580,7 @@ class RouterSpec extends FreshHistorySpec {
 
     withClue("the app has a page, so the guard is asked as usual, and the push counts from the initial entry: ") {
       router.pushState(SignupPage)
-      asked shouldBe List(
+      guard.asked shouldBe List(
         NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test")
       )
       expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)

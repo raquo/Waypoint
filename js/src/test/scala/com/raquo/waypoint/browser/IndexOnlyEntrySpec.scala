@@ -1,8 +1,8 @@
 package com.raquo.waypoint.browser
 
-import com.raquo.laminar.api.L._
 import com.raquo.waypoint.{NavigationEvent, Router}
-import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Prevent}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalactic
@@ -44,13 +44,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
   }
 
   it("on push, saves only the index if the page fails to encode, and still knows Back from Forward") {
-    var prevent = false
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(prevent)
-      },
+      preventNavigation = guard,
       codecSerializePage = failingSerializer(LoginPage)
     )
 
@@ -62,11 +58,11 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
       HistoryProbe
         .afterPopStates(2) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
@@ -80,10 +76,10 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             expectIndexOnly(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -94,7 +90,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(4) shouldBe List(
+            guard.asked.drop(4) shouldBe List(
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -120,12 +116,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
 
   it("on a hash change, saves only the index if the page fails to encode, and still knows Back from Forward") {
     var failEncoding = false
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false) // allow everything
-      },
+      preventNavigation = guard,
       codecSerializePage = failingSerializer(LibraryPage(700), () => failEncoding)
     )
     failEncoding = true
@@ -134,21 +127,21 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { dom.window.location.hash = "#section" }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LibraryPage(700), NavigationKind.HashChange, "/app/library/700#section")
           )
           expectIndexOnly(router, LibraryPage(700), "/app/library/700#section", navigationIndex = 1)
           takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode LibraryPage(700)")
 
           router.pushState(SignupPage) // index 2
-          asked.drop(1) shouldBe List(
+          guard.asked.drop(1) shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), SignupPage, NavigationKind.Push, "/signup/test")
           )
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(2) shouldBe List(
+            guard.asked.drop(2) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LibraryPage(700), NavigationKind.Back, "/app/library/700#section")
             )
             expectIndexOnly(router, LibraryPage(700), "/app/library/700#section", navigationIndex = 1)
@@ -172,12 +165,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
   }
 
   it("on initial load on a URL that matches no route, saves only the index if the fallback page fails to encode") {
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false) // allow everything
-      },
+      preventNavigation = guard,
       routeFallback = _ => HomePage,
       initialRelativeUrl = "/nope/not-a-route",
       codecSerializePage = failingSerializer(HomePage)
@@ -190,7 +180,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
 
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-        asked shouldBe List(
+        guard.asked shouldBe List(
           NavigationEvent[AppPage](HomePage, LoginPage, NavigationKind.Push, "/hello/login"),
           NavigationEvent[AppPage](LoginPage, HomePage, NavigationKind.Back, "/nope/not-a-route")
         )
@@ -204,12 +194,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
   }
 
   it("saves only the index, without an error, if serializePage returns an empty string") {
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false) // allow everything
-      },
+      preventNavigation = guard,
       codecSerializePage = page => {
         if (page == LoginPage) {
           ""
@@ -227,7 +214,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
@@ -236,7 +223,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -248,12 +235,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
 
   it("on Back to an entry whose page decodes but fails to encode, saves only the index") {
     var failEncoding = false
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false) // allow everything
-      },
+      preventNavigation = guard,
       codecSerializePage = failingSerializer(LoginPage, () => failEncoding)
     )
 
@@ -268,7 +252,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
@@ -281,7 +265,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
           // The router has the right index: Forward is still a Forward, and works normally.
           failEncoding = false
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -295,12 +279,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
     // The old format is just the serialized page, without our index.
     dom.window.history.pushState(serializePage(TextPage("foreign")), "", "/app/test/foreign")
 
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false) // allow everything
-      },
+      preventNavigation = guard,
       codecSerializePage = failingSerializer(TextPage("foreign"))
     ) // index 0, after the entry above
 
@@ -308,7 +289,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe Nil // We don't ask the guard about moves onto entries without our index.
+          guard.asked shouldBe Nil // We don't ask the guard about moves onto entries without our index.
           withClue("the page comes from the entry, which then has neither index nor page: ") {
             expectIndexOnly(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
           }
@@ -316,13 +297,13 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
             expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
           }
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked shouldBe Nil
+            guard.asked shouldBe Nil
             withClue("the page now comes from the URL, without a decode error: ") {
               expectIndexOnly(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
               takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode TextPage(foreign)")
@@ -335,12 +316,9 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
 
   it("on Back to an entry whose page neither decodes nor encodes, saves only the index") {
     var failEncoding = false
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = makeRouter(
-      preventNavigation = { ev =>
-        asked = asked :+ ev
-        EventStream.fromValue(false) // allow everything
-      },
+      preventNavigation = guard,
       codecSerializePage = failingSerializer(LoginPage, () => failEncoding)
     )
 
@@ -353,7 +331,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
@@ -366,7 +344,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -374,7 +352,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
         }
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-            asked.drop(4) shouldBe List(
+            guard.asked.drop(4) shouldBe List(
               NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
             )
             expectIndexOnly(router, LoginPage, "/hello/login", navigationIndex = 1)

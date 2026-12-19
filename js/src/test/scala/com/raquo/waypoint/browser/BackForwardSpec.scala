@@ -2,7 +2,8 @@ package com.raquo.waypoint.browser
 
 import com.raquo.laminar.api.L._
 import com.raquo.waypoint.NavigationEvent
-import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy}
+import com.raquo.waypoint.fixtures.{AppPage, HistoryProbe, HistorySpy, RecordingGuard}
+import com.raquo.waypoint.fixtures.RecordingGuard.Answer.{Allow, Defer, Prevent}
 import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
@@ -17,11 +18,8 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
   it("commits a real Back and a real Forward navigation, without undoing anything") {
 
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false) // allow everything
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -32,7 +30,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
             NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
@@ -44,7 +42,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
-            asked.drop(3) shouldBe List(
+            guard.asked.drop(3) shouldBe List(
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
             withClue("an allowed navigation must not be undone: ") {
@@ -59,11 +57,8 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
     // This is the whole reason the router stamps a sequential index into every history entry:
     // the URL alone can not say which direction the browser moved in.
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(false)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LibraryPage(700)) // index 1, same URL as index 0
 
@@ -74,7 +69,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
         .afterPopStates(1) { spy.browserBack() }
         .map { _ =>
           expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
-          asked shouldBe List(
+          guard.asked shouldBe List(
             NavigationEvent[AppPage](LibraryPage(700), LibraryPage(700), NavigationKind.Push, "/app/library/700"),
             NavigationEvent[AppPage](LibraryPage(700), LibraryPage(700), NavigationKind.Back, "/app/library/700")
           )
@@ -82,7 +77,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
         .flatMap { _ =>
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
             expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 1)
-            asked.drop(2) shouldBe List(
+            guard.asked.drop(2) shouldBe List(
               NavigationEvent[AppPage](LibraryPage(700), LibraryPage(700), NavigationKind.Forward, "/app/library/700")
             )
           }
@@ -92,15 +87,15 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
   it("prevents a real Back navigation, undoes it by going forward, and allows a later Back") {
 
-    var prevent = false
-    val router = makeRouter(preventNavigation = _ => EventStream.fromValue(prevent))
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
 
       // The browser performs the Back itself and only then tells the router, so "preventing" it
       // really means navigating forward again. Hence two popstate events: the Back itself, and
@@ -118,7 +113,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
           // The undo did not leave the router wedged: with the guard lifted, the very same Back
           // navigation now goes through. (The router swallowed the undo's popstate, and nothing
           // else.)
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
@@ -138,8 +133,8 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
   it("prevents a real Forward navigation, undoes it by going back, and allows a later Forward") {
 
-    var prevent = false
-    val router = makeRouter(preventNavigation = _ => EventStream.fromValue(prevent))
+    val guard = new RecordingGuard(_ => Allow)
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
     router.pushState(SignupPage) // index 2
@@ -151,7 +146,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
         }
         .flatMap { _ =>
-          prevent = true
+          guard.answer = _ => Prevent
           spy.reset()
           HistoryProbe.afterPopStates(2) { spy.browserForward() }.map { _ =>
             withClue("a prevented Forward must be undone by going one entry back: ") {
@@ -161,7 +156,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
           }
         }
         .flatMap { _ =>
-          prevent = false
+          guard.answer = _ => Allow
           spy.reset()
           HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
@@ -231,22 +226,20 @@ class BackForwardSpec extends BrowserNavigationSpec {
     // E.g. other code, such as a dialog library, added an entry with `history.pushState`, so
     // that Back closes the dialog. Back then returns to the entry the app is on, so there is no
     // page to go to.
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      EventStream.fromValue(true)
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    guard.answer = _ => Prevent
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // prevented, so the app stays on index 0
-    asked shouldBe List(
+    guard.asked shouldBe List(
       NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login")
     )
-    asked = Nil
+    guard.asked = Nil
     dom.window.history.pushState("modal", "", "/hello/login")
 
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-        asked shouldBe Nil
+        guard.asked shouldBe Nil
         spy.moves shouldBe Nil
         expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
       }
@@ -255,49 +248,46 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
   it("cancels a pending Back without asking the guard again when Forward returns to the entry the app is on") {
 
-    val guardBus = new EventBus[Boolean]
-    var asked = List.empty[NavigationEvent[AppPage]]
-    val router = makeRouter(preventNavigation = { ev =>
-      asked = asked :+ ev
-      guardBus.events
-    })
+    val guard = new RecordingGuard(_ => Allow)
+    guard.answer = _ => Defer
+    val router = makeRouter(preventNavigation = guard)
 
     router.pushState(LoginPage) // index 1
-    guardBus.emit(false)
+    guard.bus.emit(false)
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
-    asked shouldBe List(
+    guard.asked shouldBe List(
       NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login")
     )
-    asked = Nil
+    guard.asked = Nil
 
     HistorySpy.useAsync { spy =>
       HistoryProbe
         .afterPopStates(1) { spy.browserBack() }
         .flatMap { _ =>
-          asked shouldBe List( // pending
+          guard.asked shouldBe List( // pending
             NavigationEvent[AppPage](LoginPage, LibraryPage(700), NavigationKind.Back, "/app/library/700")
           )
           HistoryProbe.afterPopStates(1) { spy.browserForward() }
         }
         .map { _ =>
           withClue("returning to the entry the app is on is not a navigation: ") {
-            asked shouldBe List(
+            guard.asked shouldBe List(
               NavigationEvent[AppPage](LoginPage, LibraryPage(700), NavigationKind.Back, "/app/library/700")
             )
           }
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
 
           // The Back is no longer pending, so its late answer does nothing.
-          guardBus.emit(false)
+          guard.bus.emit(false)
           expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
           spy.moves shouldBe Nil
 
           // The router still knows where the browser is.
           router.pushState(SignupPage)
-          asked.drop(1) shouldBe List(
+          guard.asked.drop(1) shouldBe List(
             NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test")
           )
-          guardBus.emit(false)
+          guard.bus.emit(false)
           expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
         }
     }
@@ -358,11 +348,12 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
   it("does not get the page title for a Back that the guard prevents") {
 
-    var prevent = false
+    val guard = new RecordingGuard(_ => Allow)
+    var failLoginTitle = false
     val router = makeRouter(
-      preventNavigation = _ => EventStream.fromValue(prevent),
+      preventNavigation = guard,
       getPageTitle = { page =>
-        if (page == LoginPage && prevent) {
+        if (page == LoginPage && failLoginTitle) {
           throw new Exception("Test title failed for LoginPage")
         } else {
           page.toString
@@ -374,7 +365,8 @@ class BackForwardSpec extends BrowserNavigationSpec {
     router.pushState(SignupPage) // index 2
 
     HistorySpy.useAsync { spy =>
-      prevent = true
+      guard.answer = _ => Prevent
+      failLoginTitle = true
       HistoryProbe
         .afterPopStates(2) { spy.browserBack() }
         .map { _ =>
@@ -390,14 +382,11 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
     // Without our index, the initial entry would look like a new hash change entry when we go
     // Back to it.
-    var asked = List.empty[NavigationEvent[AppPage]]
+    val guard = new RecordingGuard(_ => Allow)
     val router = withThrowingHistoryMethod("replaceState") {
       makeRouter(
         initialRelativeUrl = "/hello/login",
-        preventNavigation = { ev =>
-          asked = asked :+ ev
-          EventStream.fromValue(false)
-        }
+        preventNavigation = guard
       )
     }
     takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
@@ -408,7 +397,7 @@ class BackForwardSpec extends BrowserNavigationSpec {
 
     HistorySpy.useAsync { spy =>
       HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
-        asked shouldBe List(
+        guard.asked shouldBe List(
           NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
           NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
         )
