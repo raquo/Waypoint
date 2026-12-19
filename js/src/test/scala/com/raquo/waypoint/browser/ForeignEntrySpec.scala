@@ -610,7 +610,7 @@ class ForeignEntrySpec extends BrowserNavigationSpec {
     // in that entry, going Back to it would look like a new entry one step forward, and the next
     // push would get the wrong index.
     val router = makeRouter(initialRelativeUrl = "/nope/not-a-route") // the default routeFallback throws
-    HistoryProbe.stateJson shouldBe js.JSON.stringify(ourState(0, pageStr = null))
+    HistoryProbe.stateJson shouldBe indexOnlyStateJson(0)
 
     router.pushState(LoginPage) // index 1
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)

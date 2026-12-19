@@ -21,9 +21,6 @@ import scala.scalajs.js
   */
 class UncommittedHashEntrySpec extends BrowserNavigationSpec {
 
-  /** What the router saves in a hash change entry when it arrives: its index, without a page. */
-  private def indexOnlyStateJson(index: js.Any): String = js.JSON.stringify(ourState(index, pageStr = null))
-
   it("saves the index of a hash change entry whose navigation was superseded, so that a later jump onto it gets that index") {
 
     val guardBus = new EventBus[Boolean]

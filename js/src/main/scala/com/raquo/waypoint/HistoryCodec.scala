@@ -225,7 +225,7 @@ object HistoryCodec {
     *
     * @param cause the error that `deserializePage` threw, if any
     */
-  private[waypoint] def invalidStateException(state: Any, cause: Throwable): WaypointException = {
+  private def invalidStateException(state: Any, cause: Throwable): WaypointException = {
     // `JSON.stringify` throws if the state has a loop (an object that contains itself)
     // or a BigInt. User-supplied history state can potentially have both,
     // and `decodePage` must not throw.

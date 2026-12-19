@@ -47,8 +47,6 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
     }
   }
 
-  private def currentStateJson: String = js.JSON.stringify(dom.window.history.state)
-
   private def currentPath: String = dom.window.location.pathname
 
   private def busyWait(ms: Double): Unit = {
@@ -61,23 +59,11 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
     * @param duringEvent runs in each `popstate` handler, after we record the event.
     */
   private def recordBurst(duringEvent: dom.PopStateEvent => Unit = _ => ())(moves: => Unit): Future[List[Seen]] = {
-    var seen = List.empty[Seen]
-    val handler: js.Function1[dom.PopStateEvent, Unit] = { ev =>
-      seen = seen :+ Seen(js.JSON.stringify(ev.state), currentStateJson, currentPath)
+    HistoryProbe.recordPopStatesSettle { ev =>
+      val seen = Seen(js.JSON.stringify(ev.state), HistoryProbe.stateJson, currentPath)
       duringEvent(ev)
-    }
-    dom.window.addEventListener("popstate", handler)
-    HistoryProbe
-      .afterPopStatesSettle()(moves)
-      .map { count =>
-        dom.window.removeEventListener("popstate", handler)
-        seen.length shouldBe count
-        seen
-      }
-      .recover { case err =>
-        dom.window.removeEventListener("popstate", handler)
-        throw err
-      }
+      seen
+    }(moves)
   }
 
   /** The event for entry `i`, with the browser on that entry. */
@@ -116,7 +102,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
         Future.successful(())
       case (expectedState, i) :: rest =>
         withClue(s"entry $i: ") {
-          currentStateJson shouldBe expectedState
+          HistoryProbe.stateJson shouldBe expectedState
           currentPath shouldBe path(i)
         }
         if (rest.isEmpty) {
@@ -136,7 +122,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
         (1 to backs).foreach(_ => dom.window.history.back())
       }.map { seen =>
         seen shouldBe (1 to backs).map(n => seenOn(8 - n)).toList
-        currentStateJson shouldBe stateJson(8 - backs)
+        HistoryProbe.stateJson shouldBe stateJson(8 - backs)
         currentPath shouldBe path(8 - backs)
       }
     }
@@ -153,7 +139,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
       }
       .map { seen =>
         seen shouldBe List(seenOn(5), seenOn(6), seenOn(7))
-        currentStateJson shouldBe stateJson(7)
+        HistoryProbe.stateJson shouldBe stateJson(7)
       }
   }
 
@@ -164,7 +150,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
     var afterWait = List.empty[String]
     recordBurst(duringEvent = { _ =>
       busyWait(100)
-      afterWait = afterWait :+ currentStateJson
+      afterWait = afterWait :+ HistoryProbe.stateJson
     }) {
       (1 to 3).foreach(_ => dom.window.history.back())
     }.map { seen =>
@@ -184,7 +170,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
       dom.window.history.back()
     }.map { seen =>
       seen shouldBe List(seenOn(7), seenOn(6))
-      currentStateJson shouldBe stateJson(6)
+      HistoryProbe.stateJson shouldBe stateJson(6)
     }
   }
 
@@ -196,7 +182,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
   private def recordFor(ms: Double)(action: => Unit): Future[List[Seen]] = {
     var seen = List.empty[Seen]
     val handler: js.Function1[dom.PopStateEvent, Unit] = { ev =>
-      seen = seen :+ Seen(js.JSON.stringify(ev.state), currentStateJson, currentPath)
+      seen = seen :+ Seen(js.JSON.stringify(ev.state), HistoryProbe.stateJson, currentPath)
     }
     dom.window.addEventListener("popstate", handler)
     val promise = Promise[List[Seen]]()
@@ -228,7 +214,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
           dom.window.history.pushState(js.Dynamic.literal(i = 99), "", path(99))
         }.map { seen =>
           seen shouldBe Nil
-          currentStateJson shouldBe stateJson(99)
+          HistoryProbe.stateJson shouldBe stateJson(99)
           currentPath shouldBe path(99)
           ()
         }
@@ -238,7 +224,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
         // `history.length` only after this Back: until then, Chrome shows a stale count (see the
         // hash change test below). The push went after entry 3, so it replaced entry 4.
         HistoryProbe.afterPopStates(1) { dom.window.history.back() }.map { _ =>
-          currentStateJson shouldBe stateJson(3)
+          HistoryProbe.stateJson shouldBe stateJson(3)
           dom.window.history.length shouldBe lengthBefore
           ()
         }
@@ -264,7 +250,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
           dom.window.location.hash = "#section"
         }.map { seen =>
           seen shouldBe List(Seen("null", "null", path(2)))
-          currentStateJson shouldBe "null"
+          HistoryProbe.stateJson shouldBe "null"
           currentPath shouldBe path(2)
           dom.window.location.hash shouldBe "#section"
           // Chrome's `history.length` is stale now: it changes at the hash change, then the
@@ -280,7 +266,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
         // The hash change entry replaced entries 3 and 4: there's nothing to go Forward to.
         recordFor(500) { dom.window.history.forward() }.map { seen =>
           seen shouldBe Nil
-          currentStateJson shouldBe "null"
+          HistoryProbe.stateJson shouldBe "null"
           dom.window.location.hash shouldBe "#section"
           ()
         }
@@ -311,7 +297,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
         recordBurst() {
           dom.window.history.go(1)
           dom.window.history.replaceState(js.Dynamic.literal(i = 98), "", path(98))
-          afterReplace = (currentStateJson, currentPath)
+          afterReplace = (HistoryProbe.stateJson, currentPath)
         }.map((afterReplace, _))
       }
       .flatMap { case (afterReplace, seen) =>
@@ -371,7 +357,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
       // The second Back went from 7 to 6, and the go never moved the browser.
       seen shouldBe List(seenOn(7), seenOn(6))
       goCalls shouldBe 1
-      currentStateJson shouldBe stateJson(6)
+      HistoryProbe.stateJson shouldBe stateJson(6)
       currentPath shouldBe path(6)
     }
   }
@@ -395,7 +381,7 @@ class HistoryEventsSpec extends BrowserNavigationSpec {
         // The browser ends up where the five moves add up to, but it doesn't tell us about every
         // entry it passed: 3 events for 5 moves.
         seen shouldBe List(seenOn(3), seenOn(2), seenOn(3))
-        currentStateJson shouldBe stateJson(3)
+        HistoryProbe.stateJson shouldBe stateJson(3)
         currentPath shouldBe path(3)
       }
   }

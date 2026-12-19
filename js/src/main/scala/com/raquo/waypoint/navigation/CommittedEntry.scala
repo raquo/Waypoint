@@ -14,9 +14,9 @@ package com.raquo.waypoint.navigation
   *                     load, or when `routeFallback` gave the page.
   * @param pageTitleOpt `None` if we kept the document title, e.g. `getPageTitle` threw.
   */
-private[waypoint] final class CommittedEntry[Page](
-  val indexOpt: Option[Int],
-  val pageOpt: Option[Page],
-  val relativeUrl: String,
-  val pageTitleOpt: Option[String]
+private[waypoint] final case class CommittedEntry[Page](
+  indexOpt: Option[Int],
+  pageOpt: Option[Page],
+  relativeUrl: String,
+  pageTitleOpt: Option[String]
 )

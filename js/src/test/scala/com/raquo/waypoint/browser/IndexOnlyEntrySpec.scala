@@ -30,7 +30,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
   ): Assertion = {
     router.currentPageSignal.now() shouldBe page
     dom.window.location.href shouldBe (origin + relativeUrl)
-    HistoryProbe.stateJson shouldBe js.JSON.stringify(ourState(navigationIndex, pageStr = null))
+    HistoryProbe.stateJson shouldBe indexOnlyStateJson(navigationIndex)
   }
 
   /** A codec that throws for `failPage`, but only while `fail()` is true. */

@@ -99,27 +99,14 @@ class RapidPressesSpec extends BrowserNavigationSpec {
     * router handled the event.
     */
   private def recordBurst(router: Router[AppPage], spy: HistorySpy)(burst: => Unit): Future[List[Seen]] = {
-    var seen = List.empty[Seen]
-    val handler: js.Function1[dom.PopStateEvent, Unit] = { _ =>
-      seen = seen :+ Seen(
+    HistoryProbe.recordPopStatesSettle { _ =>
+      Seen(
         browserIndex = entries.indexWhere { case (_, url) => origin + url == dom.window.location.href },
         stateJson = HistoryProbe.stateJson,
         routerPage = router.currentPageSignal.now(),
         movesSoFar = spy.moves.length
       )
-    }
-    dom.window.addEventListener("popstate", handler)
-    HistoryProbe
-      .afterPopStatesSettle()(burst)
-      .map { count =>
-        dom.window.removeEventListener("popstate", handler)
-        seen.length shouldBe count
-        seen
-      }
-      .recover { case err =>
-        dom.window.removeEventListener("popstate", handler)
-        throw err
-      }
+    }(burst)
   }
 
   private def stateJsonOf(index: Int): String = {

@@ -83,6 +83,13 @@ with PerTestOwner { this: Suite =>
     js.Dynamic.literal(waypoint = js.Dynamic.literal(index = navigationIndex, page = pageStr))
   }
 
+  /** JSON of [[ourState]] with only the index, e.g. what the router saves in a hash change entry
+    * when it arrives, or when a page fails to encode.
+    */
+  protected def indexOnlyStateJson(navigationIndex: js.Any): String = {
+    js.JSON.stringify(ourState(navigationIndex, pageStr = null))
+  }
+
   protected def makeRouter(
     preventNavigation: NavigationEvent[AppPage] => EventStream[Boolean] = _ => EventStream.fromValue(false),
     routeFallback: String => AppPage = url => throw new Exception(s"Test router has no route for URL: $url"),

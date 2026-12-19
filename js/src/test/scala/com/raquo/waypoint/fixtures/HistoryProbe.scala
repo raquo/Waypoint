@@ -2,7 +2,7 @@ package com.raquo.waypoint.fixtures
 
 import org.scalajs.dom
 
-import scala.concurrent.{Future, Promise}
+import scala.concurrent.{ExecutionContext, Future, Promise}
 import scala.scalajs.js
 import scala.scalajs.js.timers
 
@@ -221,5 +221,34 @@ object HistoryProbe {
     action
 
     promise.future
+  }
+
+  /** Like [[afterPopStatesSettle]], and also records `record(ev)` for every `popstate`, in order.
+    *
+    * `record` runs after the router handled the event, if the router was created before this
+    * call (its listener is registered first).
+    */
+  def recordPopStatesSettle[A](
+    record: dom.PopStateEvent => A
+  )(
+    action: => Unit
+  )(implicit
+    ec: ExecutionContext
+  ): Future[List[A]] = {
+    var seen = List.empty[A]
+    val handler: js.Function1[dom.PopStateEvent, Unit] = { ev =>
+      seen = seen :+ record(ev)
+    }
+    dom.window.addEventListener("popstate", handler)
+    afterPopStatesSettle()(action)
+      .map { count =>
+        dom.window.removeEventListener("popstate", handler)
+        assert(seen.length == count, s"Recorded ${seen.length} popstate event(s), but saw $count")
+        seen
+      }
+      .recover { case err =>
+        dom.window.removeEventListener("popstate", handler)
+        throw err
+      }
   }
 }
