@@ -1,7 +1,7 @@
 package com.raquo.waypoint
 
 import scala.scalajs.js
-import scala.scalajs.js.JSON
+import scala.scalajs.js.|
 import scala.scalajs.js.annotation.JSName
 import scala.util.{Failure, Success, Try}
 
@@ -30,79 +30,72 @@ class HistoryCodec[BasePage](
     * object, with only our [[HistoryCodec.waypointKey]] field. Waypoint replaces any other state
     * that the entry had.
     *
-    * If [[serializePage]] returns an empty string (or `null`), saves only the index (see [[encodeIndexOnly]]).
+    * If [[serializePage]] returns an empty string (or `null`), saves no page (see [[encodeWithoutPage]]).
     * If it throws, this throws too.
+    *
+    * @param navigationIndexOpt `None` saves `index: null`, for an entry whose index the router
+    *                           does not know.
     */
-  def encodeState(
-    navigationIndex: Int,
+  private[waypoint] def encodeState(
+    navigationIndexOpt: Option[Int],
     page: BasePage
   ): HistoryCodec.State = {
     val pageStr = serializePage(page)
     HistoryCodec.newState(
-      navigationIndex = navigationIndex,
+      navigationIndexOpt = navigationIndexOpt,
       pageStr = if (pageStr == null || pageStr.isEmpty) null else pageStr
     )
   }
 
-  /** History state with our index, but no page (`page: null`). The router saves this when
-    * `serializePage` throws. It's the same as what [[encodeState]] returns when `serializePage`
-    * returns an empty string.
+  /** History state with our index (or `index: null`, as in [[encodeState]]), but no page
+    * (`page: null`). The router saves this when `serializePage` throws. It's the same as what
+    * [[encodeState]] returns when `serializePage` returns an empty string.
     */
-  def encodeIndexOnly(navigationIndex: Int): HistoryCodec.State = {
-    HistoryCodec.newState(navigationIndex, pageStr = null)
+  private[waypoint] def encodeWithoutPage(navigationIndexOpt: Option[Int]): HistoryCodec.State = {
+    HistoryCodec.newState(navigationIndexOpt, pageStr = null)
   }
 
-  /** Decodes a History API state into our index and page. Never throws.
+  /** Decodes the page from a History API state. Never throws. To read our index, see [[decodeIndex]].
     *
-    * Returns `(maybeIndex, maybePage)`:
-    *  - `maybeIndex`:
-    *    - `Some(index)` if the state has our field with a valid index, including when we saved
-    *      no page, or the page fails to decode.
-    *    - `None` otherwise: the state is null, a string (saved by Waypoint v10.0.0-M7 or older),
-    *      other code's state without our field, or our field is broken.
-    *  - `maybePage`:
-    *    - `None` if the state has no page of ours: it is null, we saved only the index, or it is
-    *      other code's state without our field (anything other than a string).
-    *    - `Some(Success(page))` if [[deserializePage]] decoded the page. A string state is
-    *      decoded as a whole: Waypoint v10.0.0-M7 and older saved just the serialized page.
-    *    - `Some(Failure(error))` if [[deserializePage]] threw, or our field is broken: it's not
-    *      an object, its index is missing or not a whole number, or its page is not a string.
-    *      The error is a [[HistoryCodec.invalidStateException]].
+    *  - `None` if the state has no page of ours: it is null, we saved only the index, or it is
+    *    other code's state without our field (anything other than a string).
+    *  - `Some(Success(page))` if [[deserializePage]] decoded the page. A string state is decoded
+    *    as a whole: Waypoint v10.0.0-M7 and older saved just the serialized page.
+    *  - `Some(Failure(error))` if [[deserializePage]] threw, or our field is broken: it's not an
+    *    object, its index is missing or not null or a whole number, or its page is not a string.
+    *    The error is a [[HistoryCodec.invalidStateException]].
     */
-  def decodeState(state: Any): (Option[Int], Option[Try[BasePage]]) = {
+  private[waypoint] def decodePage(state: Any): Option[Try[BasePage]] = {
     state match {
       case null =>
-        (None, None)
+        None
       case pageStr: String =>
-        // Waypoint v10.0.0-M7 and older saved just the serialized page, so we pass the whole
-        // string to `deserializePage`. The string might also come from other code that calls
-        // `history.pushState`. Then `deserializePage` will most likely throw, and we return
-        // that error.
-        (None, Some(deserializeState(state, pageStr)))
+        // Waypoint v10.0.0-M7 and older saved just the serialized page.
+        Some(deserializeState(state, pageStr))
       case _ =>
         HistoryCodec.waypointField(state) match {
           case None =>
-            // Not our state, e.g. other code's own object. Nothing of ours to decode.
-            (None, None)
+            // Not our state. Nothing of ours to decode.
+            None
           case Some(waypointValue) =>
             (for {
               fields <- HistoryCodec.objectFields(waypointValue)
-              index <- HistoryCodec.indexFromWaypointFields(fields)
+              _ <- HistoryCodec.indexFromWaypointFields(fields)
             } yield {
-              (Some(index), decodePage(state, fields))
+              pageFromWaypointFields(state, fields)
             }).getOrElse(
               // Our field is not an object, or it has no valid index.
-              (None, Some(Failure(HistoryCodec.invalidStateException(state, cause = null))))
+              Some(Failure(HistoryCodec.invalidStateException(state, cause = null)))
             )
         }
     }
   }
 
   /** Decodes the page from our fields in `state`. `None` if we saved only the index. */
-  private def decodePage(state: Any, fields: js.Dictionary[js.Any]): Option[Try[BasePage]] = {
+  private def pageFromWaypointFields(state: Any, fields: js.Dictionary[js.Any]): Option[Try[BasePage]] = {
     (fields.get(HistoryCodec.pageKey): Option[Any]) match {
       case None | Some(null) | Some(()) =>
-        None // Only the index was saved, see `encodeIndexOnly`.
+        None // We saved no page, see `encodeWithoutPage`.
       case Some(pageStr: String) =>
         Some(deserializeState(state, pageStr))
       case Some(_) =>
@@ -121,14 +114,17 @@ class HistoryCodec[BasePage](
 
   /** Reads only our index from a History API state, never the page.
     *
-    * Unlike [[decodeState]], this does not call [[deserializePage]], so it's cheap,
-    * and there are no errors to report. Returns `None` if the state has no valid index of ours.
+    * Unlike [[decodePage]], this does not call [[deserializePage]], so it's cheap, and there are
+    * no errors to report. Returns `None` if the state has no valid index of ours: e.g. it is null,
+    * a string (saved by Waypoint v10.0.0-M7 or older), other code's state, our field has
+    * `index: null` (we saved no index), or our field is broken.
     */
-  def decodeIndex(state: Any): Option[Int] = {
+  private[waypoint] def decodeIndex(state: Any): Option[Int] = {
     HistoryCodec
       .waypointField(state)
       .flatMap(HistoryCodec.objectFields)
       .flatMap(HistoryCodec.indexFromWaypointFields)
+      .flatten
   }
 }
 
@@ -152,21 +148,23 @@ object HistoryCodec {
     * We only use this class to write the state. When we read `history.state`, we check every
     * field, because the state might not be ours, or it might be broken.
     */
-  final class State private[HistoryCodec] (data: WaypointState) extends js.Object {
+  private[waypoint] final class State private[HistoryCodec] (data: WaypointState) extends js.Object {
 
     @JSName(waypointKey)
     val waypoint: WaypointState = data
   }
 
   /** The value of the `waypoint` field in [[State]]. */
-  final class WaypointState private[HistoryCodec] (
-    navigationIndex: Int,
+  private[waypoint] final class WaypointState private[HistoryCodec] (
+    navigationIndexOpt: Option[Int],
     pageValue: String
   ) extends js.Object {
 
-    /** Sequential index of the history entry, which tells the router Back from Forward. */
+    /** Sequential index of the history entry, which tells the router Back from Forward.
+      * `null` if the router does not know the entry's index.
+      */
     @JSName(indexKey)
-    val index: Int = navigationIndex
+    val index: Int | Null = navigationIndexOpt.fold[Int | Null](null)(index => index)
 
     /** The result of `serializePage`, or `null` if we saved only the index. */
     @JSName(pageKey)
@@ -194,12 +192,19 @@ object HistoryCodec {
     objectFields(state).flatMap(_.get(waypointKey))
   }
 
-  private def indexFromWaypointFields(fields: js.Dictionary[js.Any]): Option[Int] = {
+  /** Our index from our fields:
+    *  - `Some(Some(index))` if it's valid
+    *  - `Some(None)` if it's `null`: we saved no index (see [[encodeState]])
+    *  - `None` if it's missing or broken
+    */
+  private def indexFromWaypointFields(fields: js.Dictionary[js.Any]): Option[Option[Int]] = {
     fields.get(indexKey).flatMap { value =>
       (value: Any) match {
+        case null =>
+          Some(None)
         case index: Int =>
           // In Scala.js, this matches a JS number only if it's a whole number in the Int range.
-          Some(index)
+          Some(Some(index))
         case _ =>
           None
       }
@@ -207,8 +212,8 @@ object HistoryCodec {
   }
 
   /** `{waypoint: {index, page}}` */
-  private def newState(navigationIndex: Int, pageStr: String): State = {
-    new State(new WaypointState(navigationIndex, pageStr))
+  private def newState(navigationIndexOpt: Option[Int], pageStr: String): State = {
+    new State(new WaypointState(navigationIndexOpt, pageStr))
   }
 
   /** History State can be any serializable JS value. Could be a string, a plain object, etc.
@@ -220,12 +225,12 @@ object HistoryCodec {
     *
     * @param cause the error that `deserializePage` threw, if any
     */
-  def invalidStateException(state: Any, cause: Throwable): WaypointException = {
+  private[waypoint] def invalidStateException(state: Any, cause: Throwable): WaypointException = {
     // `JSON.stringify` throws if the state has a loop (an object that contains itself)
     // or a BigInt. User-supplied history state can potentially have both,
-    // and `decodeState` must not throw.
+    // and `decodePage` must not throw.
     val stateStr =
-      Try(JSON.stringify(state.asInstanceOf[js.Any], null))
+      Try(js.JSON.stringify(state.asInstanceOf[js.Any], null))
         .getOrElse(String.valueOf(state))
     new WaypointException(
       message = "Unable to deserialize history state: " + stateStr,

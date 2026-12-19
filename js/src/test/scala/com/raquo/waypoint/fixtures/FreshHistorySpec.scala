@@ -7,6 +7,7 @@ import org.scalatest.funspec.AsyncFunSpec
 
 import scala.collection.mutable
 import scala.concurrent.{ExecutionContext, Future}
+import scala.scalajs.js
 import scala.util.{Failure, Success, Try}
 
 /** Base for specs that depend on the browser history being in a known state, e.g. because they
@@ -59,6 +60,47 @@ with AppRouterFixture {
     val errors = unhandledErrors.toList
     unhandledErrors.clear()
     errors
+  }
+
+  /** Makes `history.<methodName>` throw while `body` runs, as e.g. Safari does after 100 calls
+    * in 10 seconds. Restores the browser's own method afterwards, even if `body` fails.
+    */
+  protected def withThrowingHistoryMethod[A](methodName: String)(body: => A): A = {
+    breakHistoryMethod(methodName)
+    try {
+      body
+    } finally {
+      restoreHistoryMethod(methodName)
+    }
+  }
+
+  /** Like [[withThrowingHistoryMethod]], until the Future that `body` returns completes. */
+  protected def withThrowingHistoryMethodAsync[A](methodName: String)(body: => Future[A]): Future[A] = {
+    breakHistoryMethod(methodName)
+    Try(body) match {
+      case Success(future) =>
+        future.transform { result =>
+          restoreHistoryMethod(methodName)
+          result
+        }
+      case Failure(err) =>
+        restoreHistoryMethod(methodName)
+        Future.failed(err)
+    }
+  }
+
+  private def breakHistoryMethod(methodName: String): Unit = {
+    // A JS object, so this cast to js.Dynamic is safe: it's not checked, and we only set and
+    // delete one property on it.
+    val history = dom.window.history.asInstanceOf[js.Dynamic]
+    history.updateDynamic(methodName)((_: js.Any, _: js.Any, _: js.Any) =>
+      throw new Exception(s"Test $methodName failed")
+    )
+  }
+
+  private def restoreHistoryMethod(methodName: String): Unit = {
+    // Removes our own property, so the method from History.prototype is used again.
+    js.special.delete(dom.window.history.asInstanceOf[js.Dynamic], methodName)
   }
 
   override def withFixture(test: NoArgAsyncTest): FutureOutcome = {

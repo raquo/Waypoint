@@ -1,7 +1,7 @@
 package com.raquo.waypoint
 
 import com.raquo.laminar.api.L._
-import com.raquo.waypoint.navigation.{NavigationKind, NavigationRequest, PendingNavigation}
+import com.raquo.waypoint.navigation.{CommittedEntry, NavigationKind, NavigationRequest, PendingNavigation}
 import org.scalajs.dom
 
 import scala.util.{Failure, Success, Try}
@@ -18,6 +18,8 @@ import scala.util.{Failure, Success, Try}
   *                              Used on initial page load, and when the user goes to a history entry whose state
   *                              has no page we can decode (e.g. a `#fragment` change), and its URL matches no route.
   *                              When rendering a fallback page, the URL will stay the same.
+  *                              Better return a "not found" page than throw: see "Failing to Match Routes" in
+  *                              the README for what happens when this throws.
   *                              If you want to perform any logic (such as redirects) in case of this fallback,
   *                              put it in the renderer (whatever you have responding to router.currentPageSignal).
   *
@@ -36,6 +38,9 @@ import scala.util.{Failure, Success, Try}
   *                              Note that browser Back / Forward navigations and `#fragment` changes have already
   *                              happened by the time Waypoint learns about them (this is how the History API works),
   *                              so to prevent one, Waypoint sends the browser back to the history entry it came from.
+  *                              Not called when the browser moves to a history entry without Waypoint's index (e.g.
+  *                              saved by Waypoint v10.0.0-M7 or older), or when the app is on such an entry:
+  *                              Waypoint couldn't undo that move.
   *
   * @param reconcileInitialPage - receives `(savedPage, urlPage)`, and returns the page to start on.
   *
@@ -78,64 +83,77 @@ class Router[BasePage](
   currentUrl: => String = dom.window.location.href
 ) extends Router.All[BasePage] {
 
-  /** Sequential index of the history entry the app has navigated to — the entry whose page the
-    * app shows. The router saves an index into every history entry it writes, so that on
-    * `popState`, it can tell Back from Forward by comparing the entry's index with this one.
-    * Nothing else can: two adjacent entries can share a URL.
+  /** The history entry the app is on, i.e. the entry whose page the app shows.
     *
-    * Tracks the *committed* position, not the browser's current one. The browser moves
-    * before it tells us (a `popState` arrives after the fact), and we may refuse to follow, so
-    * during a pending or prevented navigation the two disagree. Holding this still until a
-    * navigation commits is what lets [[restoreCommittedEntry]] know where to return to, however
-    * far the browser has wandered.
+    * This changes only when a navigation commits. The browser moves before we hear about it, and
+    * we may undo that move, so while a navigation is pending or being undone, the browser is on
+    * another entry ([[browserIndexOpt]]). [[restoreCommittedEntry]] brings it back here.
+    *
+    * `None` only until the initial page load sets it, or if that failed early (e.g. the URL does
+    * not match `origin`).
     */
-  private var committedIndex: Int = 0
+  private var committedEntryOpt: Option[CommittedEntry[BasePage]] = None
 
-  /** Index of the history entry the browser is on, as opposed to the one the app is on
-    * ([[committedIndex]]). They differ whenever the browser has moved and we have not followed:
-    * while a guard is deciding about a Back, and after, if we decided against it, until the undo
-    * traversal lands.
+  /** History index of the entry the app is on.
     *
-    * Remembered rather than looked up. `history.state` describes the entry the browser is on, but
-    * only the one it is on *right now*, which during a `popState` need not be the entry that event
-    * is about: the browser processes queued traversals faster than it delivers their events, so
-    * `history.state` can be one or more entries ahead of `ev.state`. Measured in Chrome, with two
-    * Backs pressed in quick succession.
+    * We save an index in every history entry we write. On `popState`, we compare the entry's
+    * index with this one to tell Back from Forward. The URL can't tell: two adjacent entries can
+    * have the same URL.
+    *
+    * `None` if the app's entry has no index of ours, e.g. a page saved by Waypoint v10.0.0-M7 or
+    * older. Then we can't tell Back from Forward when the browser moves onto or off this entry,
+    * so we couldn't undo such a move. So we don't ask `preventNavigation` about it, and allow it.
     */
-  private var browserIndex: Int = 0
+  private def committedIndexOpt: Option[Int] = committedEntryOpt.flatMap(_.indexOpt)
 
-  /** True from when we call `history.go` to undo a prevented browser navigation (see
-    * [[restoreCommittedEntry]]), until the browser is back on the entry the app is on, or the
-    * next navigation is committed.
+  /** True if the browser deleted the app's entry, so [[restoreCommittedEntry]] can't go back to
+    * it. That happens if the browser adds a hash change entry while it's behind the app's entry,
+    * e.g. the user clicks an `#anchor` while a Back is pending: the browser deletes every entry
+    * after the one it's on. Cleared when a navigation commits.
     *
-    * We don't use this flag to spot the `popState` caused by our undo, e.g. "while the flag
-    * is set, ignore the next `popState`". That breaks in two ways:
-    *  - The user can press Back / Forward again before our undo lands. Then the next
-    *    `popState` is caused by the user's press, not by our undo, and we would ignore it.
-    *  - The browser can merge our undo and the user's press into one move, and fire just one
-    *    `popState` for both. Then no `popState` comes from our undo alone, and the flag would
-    *    stay set and make us ignore a later Back / Forward.
-    * Instead, we check where the browser landed (see [[isCommittedEntry]]).
+    * While it's true, no entry is the app's entry, even one with the app's index: if the browser
+    * was one entry behind the app's entry, the hash change entry takes the app's index.
+    */
+  private var appEntryIsGone: Boolean = false
+
+  /** History index of the entry the browser is on. It's not the app's entry
+    * ([[committedIndexOpt]]) while the guard decides about a Back / Forward, until our undo of a
+    * prevented one lands, and if we have no page for the entry the browser moved to (see
+    * [[handlePopState]]).
     *
-    * We only use this flag in two places:
-    *  - In [[isCommittedEntry]], if the app's entry has no index of ours (other code replaced
-    *    its state), we can only recognize it by its URL. We only do that while an undo is on
-    *    its way.
-    *  - In [[handlePopState]], when the browser lands on the app's entry, the flag tells us
-    *    whether that's most likely our undo (we keep any pending navigation), or the user
-    *    (we cancel it).
+    * We keep track of it, rather than read it from `history.state`, because of hash changes. A
+    * new hash change entry has no state of ours, and its index is one more than the index of the
+    * entry the browser was on before, which only we remember. (We save its index in it as soon
+    * as we see it, see [[handlePopState]].)
+    *
+    * During a `popState`, `history.state` is always the event's entry, even in a burst of quick
+    * Back / Forward presses: the browser applies the next one only after our handler returns
+    * (see `HistoryEventsSpec`).
+    *
+    * `None` if the browser's entry has no index of ours.
+    */
+  private var browserIndexOpt: Option[Int] = None
+
+  /** True from when we call `history.go` to undo a move (see [[restoreCommittedEntry]]), until
+    * the next `popState`.
+    *
+    * While it's true:
+    *  - We don't send another undo. [[browserIndexOpt]] still says the browser is away from the
+    *    app's entry, but the undo on its way will take it there.
+    *  - We don't write to the history. A push / replace that the guard allows waits for our undo
+    *    to land (see [[resolveNavigation]]). Otherwise a replace would write the entry the
+    *    browser is leaving, and a push would cancel our undo, and go after that entry (see
+    *    `HistoryEventsSpec`).
+    *
+    * We don't use this flag to recognize our undo's `popState`: the user can press Back / Forward
+    * before our undo lands, and the browser can merge both moves into one `popState`. Instead,
+    * [[handlePopState]] checks which entry the browser landed on.
     */
   private var undoInFlight: Boolean = false
 
-  /** Relative URL of the entry [[committedIndex]] refers to, as the browser saved it. Only
-    * needed to recognize an undo that lands on an entry without our index. The router saves its
-    * index into every entry the app is on, so this only happens if other code replaced that
-    * entry's state.
-    */
-  private var committedRelativeUrl: String = ""
-
-  /** If defined, a navigation request is still pending because `preventNavigation` has not
-    * answered about it yet. A navigation requested while it is pending supersedes it.
+  /** The navigation that waits for `preventNavigation` to answer (or, if allowed, for our undo
+    * to land, see [[resolveNavigation]]). A newer navigation supersedes it. Once a navigation is
+    * not in here, we ignore its guard's answer.
     */
   private var pendingNavigationOpt: Option[PendingNavigation[BasePage]] = None
 
@@ -163,42 +181,28 @@ class Router[BasePage](
         throw new WaypointException(s"Initial URL does not belong to origin: $initialUrl vs $origin/ - Use the full absolute URL for initialUrl, and don't include the trailing slash in origin")
       }
 
-      // Needed even if the URL matches no route, see `committedRelativeUrl` docs.
-      committedRelativeUrl = Utils.makeRelativeUrl(origin, initialUrl)
+      val initialRelativeUrl = Utils.makeRelativeUrl(origin, initialUrl)
 
-      // If the page was reloaded, or the user came back to it from another site, the current
-      // history entry already has an index that we saved earlier. Keep it: the entries around
-      // it have indexes relative to it, and Back / Forward to them will fire popState.
-      // Otherwise, this is a new entry, and we start counting from 0.
-      val initialIndex = codec.decodeIndex(dom.window.history.state).getOrElse(0)
-      committedIndex = initialIndex
-      browserIndex = initialIndex
+      // After a reload, or coming back from another site, the entry already has our index. We
+      // keep it, because the entries around it have indexes relative to it.
+      // Null state means a new entry, so we start counting from 0.
+      // Other state without our index (e.g. from Waypoint v10.0.0-M7 or older) gives `None`.
+      val initialState = dom.window.history.state
+      val initialIndexOpt = if (initialState == null) Some(0) else codec.decodeIndex(initialState)
 
+      // If `routeFallback` threw, we have no page, but we still save the index.
       val initialPageTry = initialPageForUrl(initialUrl)
+      val initialPageOpt = initialPageTry.toOption
+      val initialPageTitleOpt = initialPageOpt.flatMap(pageTitleOpt)
 
-      // Save our index in this entry, and the page if we have one, whether the page matched a
-      // route or came from `routeFallback`. Otherwise the entry has no index of ours (e.g. its
-      // state is null), and when the user goes Back to it, it looks like a new hash change
-      // entry, i.e. a step forward.
-      // We keep the current URL, rather than the page's canonical URL, because the current
-      // URL might have query params that the page does not track.
-      initialPageTry match {
-        case Success(page) =>
-          val maybePageTitle = pageTitleOpt(page)
-          dom.window.history.replaceState(
-            statedata = encodeStateOrIndexOnly(initialIndex, page),
-            title = maybePageTitle.getOrElse(dom.document.title),
-            url = committedRelativeUrl
-          )
-          maybePageTitle.foreach(replacePageTitle)
-        case Failure(_) =>
-          // `routeFallback` threw, so we have no page, but we still save the index.
-          dom.window.history.replaceState(
-            statedata = codec.encodeIndexOnly(initialIndex),
-            title = dom.document.title,
-            url = committedRelativeUrl
-          )
-      }
+      // We keep the current URL, not the page's URL, because the current URL might have query
+      // params that the page does not have.
+      setCommittedEntry(new CommittedEntry(initialIndexOpt, initialPageOpt, initialRelativeUrl, initialPageTitleOpt))
+
+      // Save our index in this entry, and the page if we have one. Without our state, going Back
+      // to this entry would look like a new hash change entry, i.e. a step forward.
+      replaceHistoryEntry(encodeEntryState(initialIndexOpt, initialPageOpt), initialPageTitleOpt, initialRelativeUrl)
+      initialPageTitleOpt.foreach(replacePageTitle)
 
       initialPageTry
     }
@@ -462,165 +466,145 @@ class Router[BasePage](
     new NavigationRequest[BasePage](
       page = page,
       kind = if (replace) NavigationKind.Replace else NavigationKind.Push,
-      relativeUrl = relativeUrlForPage(page),
-      pageTitleOpt = pageTitleOpt(page),
-      // We count from the entry the browser is on, not the one the app is on. Usually that's
-      // the same entry. It's not when the user went Back / Forward, and `preventNavigation`
-      // has not answered about that yet: the browser has already moved, and `pushState` adds
-      // the new entry after the one the browser is on.
-      destinationIndex = if (replace) browserIndex else browserIndex + 1
+      relativeUrl = relativeUrlForPage(page)
     )
   }
 
-  /** Handles the window's popstate event. Note:
-    * - this event is fired when user navigates with back / forward browser functionality
-    * - this event is fired when user changes the fragment / hash of the URL (e.g. by clicking a #link or editing the URL)
-    * - this event is fired when the router undoes a prevented navigation with `history.go`
-    * - this event is not fired for initial page load, or when we call pushState or replaceState
+  /** Handles the window's popstate event. The browser fires it:
+    * - when the user goes Back / Forward
+    * - when the user changes the URL's `#fragment` (e.g. clicks a `#link`, or edits the URL)
+    * - when we undo a prevented navigation with `history.go`
+    * but not on initial page load, or when we call `pushState` / `replaceState`.
     */
   private def handlePopState(ev: dom.PopStateEvent): Unit = {
-    // The browser has already moved, so the URL and `ev.state` describe where it now is.
-    val relativeUrl = Utils.makeRelativeUrl(origin, currentUrl)
+    // The browser has already moved, so `ev.state` and the URL describe where it now is.
+    val entryIndexOpt = codec.decodeIndex(ev.state)
 
-    // If the browser landed on the entry the app is on, there's no page to go to, so this is
-    // not a navigation, and we don't ask `preventNavigation` about it. This happens when:
-    //  - our undo of a prevented navigation lands;
-    //  - the user presses Back while a navigation is pending, then Forward;
-    //  - other code added an entry with `history.pushState` (e.g. so that Back closes a
-    //    dialog), and the user presses Back.
-    if (isCommittedEntry(codec.decodeIndex(ev.state), relativeUrl)) {
-      if (undoInFlight) {
-        // Most likely, this is our undo. If a navigation is pending now, it started after we
-        // prevented the navigation we're undoing, so we keep it.
-        undoInFlight = false
-      } else {
-        // The user came here. Like any Back / Forward, this replaces a pending navigation,
-        // but there is no page to go to, so we just cancel it.
-        pendingNavigationOpt.foreach(supersede)
+    undoInFlight = false
+
+    // If the browser is back on the app's entry, this is not a navigation, so we don't ask the
+    // guard. E.g. our undo landed, or the user pressed Back while a navigation was pending, then
+    // Forward.
+    // If the browser deleted the app's entry, no entry is the app's entry, even if it has the
+    // app's index: a hash change entry can take it (see `appEntryIsGone`).
+    if (!appEntryIsGone && entryIndexOpt.exists(committedIndexOpt.contains)) {
+      browserIndexOpt = committedIndexOpt
+      // A pending Back / Forward / hash change was about an entry that the browser has left, so
+      // we cancel it. A pending push / replace is still valid, so we keep it. If the guard has
+      // already allowed it, it was waiting for our undo to land, so we commit it now.
+      pendingNavigationOpt.foreach { pending =>
+        pending.request.kind match {
+          case _: NavigationKind.BrowserInitiated =>
+            supersede(pending)
+          case _: NavigationKind.RouterInitiated =>
+            if (pending.isAllowed) {
+              pendingNavigationOpt = None
+              commitNavigation(pending.request)
+            }
+        }
       }
-      browserIndex = committedIndex
       return
     }
 
-    // Where the app is. The guard is asked about a move away from *this* entry, so this decides
-    // whether the browser went back or forward as far as the app is concerned.
-    val originIndex = committedIndex
+    // Like any new navigation, this one cancels a pending navigation.
+    pendingNavigationOpt.foreach(supersede)
 
-    // Where the browser stood before this navigation. An entry carrying no index of ours gives
-    // us nothing to place it by, so we assume the browser appended it right where it stood — as
-    // a hash change does. This is the browser's position, not the app's: the same entry unless
-    // this navigation arrives on top of another still waiting on the guard.
-    val browserOriginIndex = browserIndex
+    val url = currentUrl
+    val relativeUrl = Utils.makeRelativeUrl(origin, url)
 
-    // Back / forward to an entry that has our index. The index tells us the direction.
-    def traverseHistory(
-      destinationPage: BasePage,
-      destinationIndex: Int
-    ): NavigationRequest[BasePage] = {
-      val kind =
-        if (destinationIndex < originIndex) {
-          NavigationKind.Back
-        } else {
-          NavigationKind.Forward
-        }
-      new NavigationRequest[BasePage](
-        page = destinationPage,
-        kind = kind,
-        relativeUrl = relativeUrl,
-        pageTitleOpt = pageTitleOpt(destinationPage),
-        destinationIndex = destinationIndex
-      )
+    // Null state means a new entry that the browser added for a hash change, right after the
+    // entry it was on. We save our state in every other entry, and in this one too, right away
+    // (see `saveHashChangeIndex` below).
+    // https://stackoverflow.com/a/33169145/2601788
+    val isHashChange = ev.state == null
+
+    // A hash change entry comes right after the entry the browser was on, which is not the
+    // app's entry if a Back / Forward is pending.
+    val destinationIndexOpt = if (isHashChange) browserIndexOpt.map(_ + 1) else entryIndexOpt
+
+    // An undo goes from the destination to the app's entry. If either has no index of ours, we
+    // couldn't undo this move, so we allow it without asking the guard, see `committedIndexOpt`.
+    // Where the browser came from doesn't matter.
+    val isUnguarded = committedIndexOpt.isEmpty || destinationIndexOpt.isEmpty
+
+    // A hash change entry replaces every entry after the browser's entry. If the browser was
+    // behind the app's entry (a Back is pending), the app's entry is gone now.
+    if (isHashChange && committedIndexOpt.exists(committedIndex => browserIndexOpt.exists(_ < committedIndex))) {
+      appEntryIsGone = true
     }
 
-    // An entry without our index. We assume that it's a new entry that the browser just added
-    // after the current one, as it does for a hash change. When committed, we save the index
-    // in this entry.
-    def appendHashChange(
-      page: BasePage
-    ): NavigationRequest[BasePage] = {
-      new NavigationRequest[BasePage](
-        page = page,
-        kind = NavigationKind.HashChange,
-        relativeUrl = relativeUrl,
-        pageTitleOpt = pageTitleOpt(page),
-        destinationIndex = browserOriginIndex + 1
-      )
+    // The browser is there now, whatever we decide next.
+    browserIndexOpt = destinationIndexOpt
+
+    // The guard is asked about a move away from the app's entry, so we compare with its index.
+    // If an index is unknown, the kind does not matter, since we don't ask the guard.
+    val kind = (committedIndexOpt, destinationIndexOpt) match {
+      case _ if isHashChange => NavigationKind.HashChange
+      case (Some(originIndex), Some(destinationIndex)) if destinationIndex < originIndex => NavigationKind.Back
+      case _ => NavigationKind.Forward
     }
 
     // For entries whose state does not give us a page. Note: `routeFallback` can throw.
     def pageFromUrl(): BasePage =
-      pageForAbsoluteUrl(currentUrl)
-        .getOrElse(routeFallback(currentUrl))
+      pageForAbsoluteUrl(url)
+        .getOrElse(routeFallback(url))
 
     val requestTry = Try {
-      val (maybeIndex, maybePageTry) = codec.decodeState(ev.state)
+      val maybePageTry = codec.decodePage(ev.state)
 
-      // The state has a page, but we could not decode it, e.g. because a new version of the
-      // app changed how pages are serialized, or because our field is broken, or because it's
-      // other code's string state that we read as a page saved by an older Waypoint. We report
-      // it, and get the page from the URL instead. When committed, we save the page again (see
+      // If the state has a page that we can't decode (e.g. a new version of the app changed how
+      // pages are serialized), we report it. When committed, we save the page again (see
       // `commitNavigation`), so that this error does not repeat next time.
       maybePageTry.foreach(_.failed.foreach(AirstreamError.sendUnhandledError))
 
-      // If the state has no page (null state, we saved only the index, or it's other code's
-      // object state without our field), or we could not decode it, we get the page from the URL.
+      // If the state has no page, or we can't decode it, we get the page from the URL.
       val destinationPage = maybePageTry.flatMap(_.toOption).getOrElse(pageFromUrl())
 
-      maybeIndex match {
-        case Some(destinationIndex) =>
-          traverseHistory(destinationPage, destinationIndex)
-        case None =>
-          // The entry has no index of ours. Usually, the state is null, because this is a new
-          // entry that the browser added for a hash change. (We save our state into every other
-          // entry, including the initial one, so null state means a hash change.)
-          // https://stackoverflow.com/a/33169145/2601788
-          //
-          // If the state is not null, this is Back / Forward to an existing entry that someone
-          // else saved, e.g. Waypoint v10.0.0-M7 or older, or other code calling `pushState`.
-          // (For an entry saved by an older Waypoint, we still get the page from its state, see
-          // `decodeState`.) We don't know in which direction or how far, because the entry has
-          // no index of ours. So we treat it like a hash change: a new entry right after the
-          // current one. If the user went Back, that's wrong.
-          appendHashChange(destinationPage)
+      new NavigationRequest[BasePage](
+        page = destinationPage,
+        kind = kind,
+        relativeUrl = relativeUrl
+      )
+    }
+
+    // A new hash change entry has no state of ours. Unless we commit it right away, we save its
+    // index in it now, while the browser is on it. Otherwise, if the navigation is then
+    // superseded or prevented, or has no page, the entry keeps null state, and a later visit
+    // from anywhere but the entry before it would get the wrong index (see
+    // `destinationIndexOpt`).
+    // The guard answers after this method returns, even a guard that answers at once (we're in
+    // an Airstream transaction), so if it allows the navigation, the commit writes the entry
+    // again. If `replaceState` throws, both writes report the error.
+    def saveHashChangeIndex(): Unit = {
+      if (isHashChange) {
+        Try(dom.window.history.replaceState(statedata = codec.encodeWithoutPage(destinationIndexOpt), title = dom.document.title))
+          .failed.foreach(AirstreamError.sendUnhandledError)
       }
     }
 
     requestTry match {
+      case Success(request) if isUnguarded =>
+        commitNavigation(request)
       case Success(request) =>
-        submitBrowserNavigation(request)
+        saveHashChangeIndex()
+        submitNavigation(request)
       case Failure(err) =>
-        // We have no page for this entry (e.g. `routeFallback` threw), so the app stays on
-        // its current page. But the browser did move, so we still update `browserIndex`.
-        // If a navigation is still waiting for its guard, we cancel it, as we would for any
-        // new navigation. It must not commit after the user has already moved elsewhere.
+        saveHashChangeIndex()
+        // We have no page for this entry (`routeFallback` threw), so the app stays on its page,
+        // and the browser stays on this entry. We don't undo the move: with the default
+        // `routeFallback`, which throws, the user could then never go Back past an old URL that
+        // no longer matches a route.
         AirstreamError.sendUnhandledError(err)
-        pendingNavigationOpt.foreach(supersede)
-        browserIndex = codec.decodeIndex(ev.state).getOrElse(browserOriginIndex + 1)
     }
   }
 
-  /** Submits a navigation the browser has *already* performed, recording where it moved to
-    * before we decide whether to keep it.
-    */
-  private def submitBrowserNavigation(request: NavigationRequest[BasePage]): Unit = {
-    browserIndex = request.destinationIndex
-    submitNavigation(request)
-  }
-
   private def submitNavigation(request: NavigationRequest[BasePage]): Unit = {
-    // Last one wins: a navigation requested while another awaits the guard supersedes it, rather
-    // than being dropped in its favour. This matches other SPA routers (Vue Router reports the
-    // loser as a `cancelled` failure, Angular as a `NavigationCancel` event), and is what an app
-    // can work with: a guard is typically pending because a confirmation dialog is on screen, and
-    // whatever the user does next — Back, a link, an app redirect — must be able to take over.
-    // Dropping the newer request instead leaves the app wedged behind a question nobody answers.
+    // The last navigation wins: it supersedes a pending one. Like Vue Router and Angular, and
+    // so that whatever the user does while a guard's dialog is open (Back, a link) takes over.
     pendingNavigationOpt.foreach(supersede)
 
     val pending = new PendingNavigation(request)
     pendingNavigationOpt = Some(pending)
-
-    // #Note `committedIndex` stays the same until this navigation completes, even if the browser already moved.
-    //  If `preventNavigation` blocks this navigation, we take the browser back to `committedIndex`.
 
     currentPageSignal.tryNow() match {
       case Success(fromPage) =>
@@ -644,24 +628,17 @@ class Router[BasePage](
     Try(preventNavigation(nav)) match {
       case Success(stream) =>
         val subscription = stream
-          // A guard stream that *emits* an error is handled the same way as a guard that *throws*
-          // synchronously (the `Failure` branch below): report it as an unhandled Airstream error
-          // and fail open. Without this the error would never resolve the pending navigation, and
-          // the router would stay blocked forever.
+          // Like a guard that throws (see below), we report the error and allow the navigation.
+          // Otherwise the navigation would stay pending forever.
           .recover[Boolean] { case err =>
             AirstreamError.sendUnhandledError(err)
             Some(false) // fail open
           }
           .take(1)
           .foreach(prevent => resolveNavigation(pending, prevent))(using owner)
-        // A synchronous guard (the common `EventStream.fromValue` case) may have resolved this
-        // navigation by now, before we got hold of its subscription. It doesn't if we're inside
-        // an Airstream transaction (e.g. in a click handler): then the stream emits after it.
-        if (pending.isResolved) {
-          subscription.kill()
-        } else {
-          pending.holdGuard(subscription)
-        }
+        // If the guard already answered (a sync guard outside of an Airstream transaction), or
+        // the navigation was superseded, this kills the subscription right away.
+        pending.holdGuard(subscription)
       case Failure(err) =>
         AirstreamError.sendUnhandledError(err)
         resolveNavigation(pending, prevent = false) // fail open
@@ -688,7 +665,7 @@ class Router[BasePage](
   private def initialPageForUrl(initialUrl: String): Try[BasePage] = {
     pageForAbsoluteUrl(initialUrl) match {
       case Some(urlPage) =>
-        codec.decodeState(dom.window.history.state)._2 match {
+        codec.decodePage(dom.window.history.state) match {
           case Some(Success(savedPage)) =>
             val urlPageUrl = relativeUrlForPage(urlPage)
             // `relativeUrlForPage` throws if the saved page has no route, then it doesn't match.
@@ -734,54 +711,33 @@ class Router[BasePage](
     }
   }
 
-  /** Whether an entry is the entry the app is on.
+  /** Drops a pending navigation, because a newer one replaces it. We ignore its guard's answer.
     *
-    * @param entryIndexOpt    our index saved in the entry, if it has one
-    * @param entryRelativeUrl the entry's URL
-    */
-  private def isCommittedEntry(
-    entryIndexOpt: Option[Int],
-    entryRelativeUrl: String
-  ): Boolean = {
-    entryIndexOpt match {
-      case Some(entryIndex) =>
-        entryIndex == committedIndex
-      case None =>
-        // The router saves its index into every entry the app is on, so if the app's entry has
-        // no index, other code replaced its state. Then we can only recognize it by its URL.
-        // We only trust a URL match while our undo is on its way. Otherwise, a different entry
-        // that has the same URL, e.g. one that other code added with `history.pushState`,
-        // would look like the app's entry.
-        undoInFlight && entryRelativeUrl == committedRelativeUrl
-    }
-  }
-
-  /** Abandons a pending navigation in favour of a newer one.
-    *
-    * Nothing is undone here. A superseded router-initiated navigation never touched the browser;
-    * a superseded browser-initiated one left the browser somewhere the navigation now replacing
-    * it is responsible for: another browser navigation has moved it on again, and a
-    * router-initiated one builds on wherever it now stands (see [[navigationRequestFromPage]])
-    * and brings it home if the guard refuses it (see [[restoreCommittedEntry]]).
+    * We don't undo anything here. A push / replace has not touched the history yet. If a
+    * Back / Forward left the browser away from the app's entry, the newer navigation deals with
+    * that: it commits from where the browser is (see [[commitNavigation]]), or, if prevented,
+    * brings the browser back (see [[restoreCommittedEntry]]).
     */
   private def supersede(pending: PendingNavigation[BasePage]): Unit = {
     pendingNavigationOpt = None
-    pending.resolve() // Any answer arriving from its guard after this point is ignored.
+    pending.killGuard()
   }
 
   private def resolveNavigation(pending: PendingNavigation[BasePage], prevent: Boolean): Unit = {
-    // We don't expect this check to ever be false: `take(1)` lets `preventNavigation` answer
-    // only once, and when a newer navigation replaces this one, we unsubscribe from the old
-    // answer stream. The check is a safety net, so that we never act on one navigation twice,
-    // even if one of those two things stops working.
-    if (!pending.isResolved) {
-      pending.resolve()
-      if (pendingNavigationOpt.contains(pending)) {
-        pendingNavigationOpt = None
-      }
+    // Should always be true: we take only one answer, and we kill the guard of a navigation
+    // that we drop. This is a safety net.
+    if (pendingNavigationOpt.contains(pending)) {
+      pending.killGuard()
       if (prevent) {
+        pendingNavigationOpt = None
         restoreCommittedEntry()
+      } else if (undoInFlight) {
+        // We don't write to the history until our undo lands (see `undoInFlight`). This
+        // navigation stays pending, and `handlePopState` commits it then. Only a push / replace
+        // can be pending here, because any `popState` ends `undoInFlight`.
+        pending.allow()
       } else {
+        pendingNavigationOpt = None
         commitNavigation(pending.request)
       }
     }
@@ -791,106 +747,164 @@ class Router[BasePage](
     * only the index. That's enough to tell Back from Forward when the user returns to this
     * entry, and the page will then come from the entry's URL.
     */
-  private def encodeStateOrIndexOnly(index: Int, page: BasePage): HistoryCodec.State = {
-    Try(codec.encodeState(index, page)) match {
+  private def encodeStateOrWithoutPage(indexOpt: Option[Int], page: BasePage): HistoryCodec.State = {
+    Try(codec.encodeState(indexOpt, page)) match {
       case Success(state) =>
         state
       case Failure(err) =>
         AirstreamError.sendUnhandledError(err)
-        codec.encodeIndexOnly(index)
+        codec.encodeWithoutPage(indexOpt)
     }
   }
 
-  private def commitNavigation(pending: NavigationRequest[BasePage]): Unit = {
-    setCommittedEntry(pending)
-
-    @inline def encodedState: HistoryCodec.State = {
-      encodeStateOrIndexOnly(pending.destinationIndex, pending.page)
+  /** Like [[encodeStateOrWithoutPage]], for an entry that may have no page. */
+  private def encodeEntryState(indexOpt: Option[Int], pageOpt: Option[BasePage]): HistoryCodec.State = {
+    pageOpt match {
+      case Some(page) => encodeStateOrWithoutPage(indexOpt, page)
+      case None => codec.encodeWithoutPage(indexOpt)
     }
-
-    def replaceEntry(state: HistoryCodec.State): Unit = {
-      dom.window.history.replaceState(
-        statedata = state,
-        title = pending.pageTitleOpt.getOrElse(dom.document.title),
-        url = pending.relativeUrl
-      )
-    }
-
-    // Every kind of navigation saves the page into its history entry, so that the
-    // history always holds what the app showed, in the current format.
-    pending.kind match {
-      case NavigationKind.Push =>
-        dom.window.history.pushState(
-          statedata = encodedState,
-          title = pending.pageTitleOpt.getOrElse(dom.document.title),
-          url = pending.relativeUrl
-        )
-
-      case NavigationKind.Replace =>
-        replaceEntry(encodedState)
-
-      case NavigationKind.HashChange =>
-        // The browser created this entry, with no state of ours. Without our index in it, we
-        // could not tell Back from Forward when the user returns to this entry.
-        replaceEntry(encodedState)
-
-      case NavigationKind.Back | NavigationKind.Forward =>
-        // The browser already moved to this entry, and it already has our state. We still
-        // write it again:
-        // - If we could not decode the entry's page, this is required. Otherwise every visit
-        //   to this entry fails to decode again.
-        // - Otherwise, it's only for consistency: e.g. if the codec can still read an old
-        //   format, this saves the page in the current one. We could skip it then.
-        // If the page fails to encode, we report it. If the entry's page still decodes, we keep
-        // it. Otherwise we save only the index, so that later visits don't report the decode
-        // error again. (The entry already has our index: that's how we got here.)
-        Try(codec.encodeState(pending.destinationIndex, pending.page)) match {
-          case Success(state) =>
-            replaceEntry(state)
-          case Failure(err) =>
-            AirstreamError.sendUnhandledError(err)
-            if (!codec.decodeState(dom.window.history.state)._2.exists(_.isSuccess)) {
-              replaceEntry(codec.encodeIndexOnly(pending.destinationIndex))
-            }
-        }
-    }
-
-    // We read the URL back from the browser, because the browser can change the URL that we
-    // give it, e.g. it saves `?query=it's` as `?query=it%27s`. Then it matches the URL that
-    // `handlePopState` gets when the browser returns to this entry.
-    committedRelativeUrl = Utils.makeRelativeUrl(origin, currentUrl)
-
-    pending.pageTitleOpt.foreach(replacePageTitle)
-    pageBus.emit(pending.page)
   }
 
-  /** Records where we are now, and forgets any undo that was aiming at where we used to be. */
-  private def setCommittedEntry(pending: NavigationRequest[BasePage]): Unit = {
-    committedIndex = pending.destinationIndex
-    browserIndex = pending.destinationIndex
-    undoInFlight = false
+  private def commitNavigation(request: NavigationRequest[BasePage]): Unit = {
+    // The index of the entry that we write. We count from the entry the browser is on. That's
+    // not the app's entry if this push / replace superseded a pending Back / Forward. We read
+    // `browserIndexOpt` now, not when the navigation was requested, because our undo can land
+    // in between. For a Back / Forward / hash change, `handlePopState` has set it to the entry
+    // that the browser moved to.
+    // If the browser's entry has no index of ours (e.g. a page saved by Waypoint v10.0.0-M7 or
+    // older), we save `index: null` in it, and a push starts counting from 0. Any number works
+    // there: the entries before it have no index either, and `pushState` drops the ones after.
+    val destinationIndexOpt = request.kind match {
+      case NavigationKind.Push => Some(browserIndexOpt.fold(0)(_ + 1))
+      case NavigationKind.Replace | NavigationKind.Back | NavigationKind.Forward | NavigationKind.HashChange => browserIndexOpt
+    }
+
+    // Only now, so that we don't report a failing `getPageTitle` for prevented navigations.
+    val pageTitleOpt = this.pageTitleOpt(request.page)
+
+    // Every navigation saves its page in its history entry, so that the history always has
+    // what the app showed, in the current format.
+    // For Back / Forward / hash change, the browser is already on this entry. We save our state
+    // in it, so that a new hash change entry gets our index, an entry saved by Waypoint
+    // v10.0.0-M7 or older gets the current format, and a page that we could not decode doesn't
+    // fail again.
+    // `pushState` / `replaceState` can throw, e.g. Safari throws after 100 calls in 10 seconds,
+    // and browsers can throw if the state is too large.
+    val historyWriteTry = Try {
+      val state = encodeStateOrWithoutPage(destinationIndexOpt, request.page)
+      request.kind match {
+        case NavigationKind.Push =>
+          // If this push superseded a pending hash change, and saving the hash change entry's
+          // index failed when it arrived (see `handlePopState`), it still has null state. We
+          // save its index, so that going Back to it later is recognized as a Back. Otherwise it
+          // would look like a new hash change entry.
+          if (dom.window.history.state == null) {
+            dom.window.history.replaceState(
+              statedata = codec.encodeWithoutPage(browserIndexOpt),
+              title = dom.document.title
+            )
+          }
+          dom.window.history.pushState(
+            statedata = state,
+            title = pageTitleOpt.getOrElse(dom.document.title),
+            url = request.relativeUrl
+          )
+
+        case NavigationKind.Replace | NavigationKind.Back | NavigationKind.Forward | NavigationKind.HashChange =>
+          replaceHistoryEntry(state, pageTitleOpt, request.relativeUrl)
+      }
+    }
+
+    historyWriteTry.failed.foreach(AirstreamError.sendUnhandledError)
+
+    // We update our state only after writing the history, so that if that throws, our state
+    // still matches the browser's.
+    val browserIsThere = request.kind match {
+      case _: NavigationKind.BrowserInitiated =>
+        true // Even if we could not write our state.
+      case _: NavigationKind.RouterInitiated =>
+        historyWriteTry.isSuccess
+    }
+    if (browserIsThere) {
+      setCommittedEntry(new CommittedEntry(destinationIndexOpt, Some(request.page), request.relativeUrl, pageTitleOpt))
+      pageTitleOpt.foreach(replacePageTitle)
+      pageBus.emit(request.page)
+    } else {
+      // As if the guard prevented this push / replace: if it superseded a pending Back /
+      // Forward, the browser is not on the app's entry, so we bring it back.
+      restoreCommittedEntry()
+    }
   }
 
-  /** Brings the browser back to the entry the app is on, undoing whatever move it made that we
-    * will not follow.
+  /** `history.replaceState`, keeping the document title if we have no page title. */
+  private def replaceHistoryEntry(
+    state: HistoryCodec.State,
+    pageTitleOpt: Option[String],
+    relativeUrl: String
+  ): Unit = {
+    dom.window.history.replaceState(
+      statedata = state,
+      title = pageTitleOpt.getOrElse(dom.document.title),
+      url = relativeUrl
+    )
+  }
+
+  /** The app and the browser are now on this entry. */
+  private def setCommittedEntry(entry: CommittedEntry[BasePage]): Unit = {
+    committedEntryOpt = Some(entry)
+    browserIndexOpt = entry.indexOpt
+    appEntryIsGone = false
+  }
+
+  /** Brings the browser back to the app's entry, after a prevented navigation.
     *
-    * It asks the same question whatever was refused — "where is the browser, and where should it
-    * be?" — rather than inverting a particular navigation. A refused Back is the obvious case,
-    * but a refused `pushState` needs it too: that push may have superseded a browser navigation,
-    * leaving the browser a step away from us even though the push wrote nothing. When the browser
-    * is already where it belongs (the usual case for a refused `pushState`), this does nothing.
+    * We don't undo a specific navigation, we just go from where the browser is to the app's
+    * entry. Usually the browser is on the app's entry after a prevented push / replace, so this
+    * does nothing, unless that push / replace superseded a pending Back / Forward.
     *
-    * We move by the whole distance, not a step at a time. The browser can be several entries away
-    * — a user can jump several at once from the Back-button menu, and it keeps moving while a
-    * guard is pending. Stepping one at a time would get home eventually, but treat each entry it
-    * crosses as a fresh navigation: one guard consultation, so potentially one prompt, per entry.
-    * Going by delta is one traversal and one `popState`, however far we go.
+    * We go the whole way in one `history.go`, not one entry at a time, which would ask the guard
+    * about every entry on the way. The browser can be several entries away, e.g. if the user
+    * picked an entry from the Back button's menu.
+    *
+    * If our undo is already on its way, we don't send another, see [[undoInFlight]].
+    *
+    * If the browser deleted the app's entry (see [[appEntryIsGone]]), there's nowhere to go.
+    * Instead, we write the app's entry (its page, URL and title) into the entry the browser is
+    * on, and that becomes the app's entry. The user stays on the app's page and URL, but the
+    * deleted entries stay deleted.
+    *
+    * That entry isn't always the hash change entry. If a Back / Forward superseded the hash
+    * change and is prevented, the browser is on that Back's entry, a real page, and we write over
+    * it, so the user loses it, while the hash change entry stays after it (see SupersedeSpec).
+    * We could undo onto the hash change entry and write there instead, but we chose not to (Dec
+    * 2026): it needs three actions in a row while the guard is deciding, the only loss is one
+    * entry in the history, and the undo would add a `history.go` that the browser can drop if
+    * the user keeps pressing Back / Forward (see HistoryEventsSpec).
     */
   private def restoreCommittedEntry(): Unit = {
-    val delta = committedIndex - browserIndex
-    if (delta != 0) { // .go(0) would reload the document – avoid that.
-      undoInFlight = true
-      dom.window.history.go(delta)
+    if (appEntryIsGone) {
+      // `appEntryIsGone` is only set when we have a committed entry.
+      committedEntryOpt.foreach { entry =>
+        // `replaceState` can throw, see `commitNavigation`. Then the entry keeps its URL, but we
+        // still make it the app's entry, so that later undos go to an entry that exists.
+        Try(replaceHistoryEntry(encodeEntryState(browserIndexOpt, entry.pageOpt), entry.pageTitleOpt, entry.relativeUrl))
+          .failed.foreach(AirstreamError.sendUnhandledError)
+        setCommittedEntry(new CommittedEntry(browserIndexOpt, entry.pageOpt, entry.relativeUrl, entry.pageTitleOpt))
+      }
+    } else if (!undoInFlight) {
+      // If an index is unknown, we can't undo. Then the browser is usually on the app's entry
+      // anyway, because we don't ask the guard about moves onto entries without our index, or
+      // while the app is on one.
+      for {
+        committedIndex <- committedIndexOpt
+        browserIndex <- browserIndexOpt
+      } {
+        val delta = committedIndex - browserIndex
+        if (delta != 0) { // .go(0) would reload the document – avoid that.
+          dom.window.history.go(delta)
+          undoInFlight = true
+        }
+      }
     }
   }
 

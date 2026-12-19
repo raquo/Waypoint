@@ -24,7 +24,7 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
     router: Router[AppPage],
     page: AppPage,
     relativeUrl: String,
-    navigationIndex: Int
+    navigationIndex: js.Any
   )(implicit
     pos: scalactic.source.Position
   ): Assertion = {
@@ -240,6 +240,93 @@ class IndexOnlyEntrySpec extends BrowserNavigationSpec {
               NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
             )
             expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+            spy.moves shouldBe Nil
+          }
+        }
+    }
+  }
+
+  it("on Back to an entry whose page decodes but fails to encode, saves only the index") {
+    var failEncoding = false
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(
+      preventNavigation = { ev =>
+        asked = asked :+ ev
+        EventStream.fromValue(false) // allow everything
+      },
+      codecSerializePage = failingSerializer(LoginPage, () => failEncoding)
+    )
+
+    router.pushState(LoginPage) // index 1
+    // An "old format" that still decodes (extra spaces), so that the entry has a working page
+    // that the router could have kept.
+    dom.window.history.replaceState(ourState(1, " " + serializePage(LoginPage)), "", "/hello/login")
+    router.pushState(SignupPage) // index 2
+    failEncoding = true
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          asked shouldBe List(
+            NavigationEvent[AppPage](LibraryPage(700), LoginPage, NavigationKind.Push, "/hello/login"),
+            NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
+            NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+          )
+          expectIndexOnly(router, LoginPage, "/hello/login", navigationIndex = 1)
+          takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode LoginPage")
+          spy.moves shouldBe Nil
+        }
+        .flatMap { _ =>
+          // The router has the right index: Forward is still a Forward, and works normally.
+          failEncoding = false
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
+            asked.drop(3) shouldBe List(
+              NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Forward, "/signup/test")
+            )
+            expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+            spy.moves shouldBe Nil
+          }
+        }
+    }
+  }
+
+  it("on Back to an entry saved by Waypoint v10.0.0-M7 or older whose page fails to encode, saves neither index nor page") {
+    // The old format is just the serialized page, without our index.
+    dom.window.history.pushState(serializePage(TextPage("foreign")), "", "/app/test/foreign")
+
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = makeRouter(
+      preventNavigation = { ev =>
+        asked = asked :+ ev
+        EventStream.fromValue(false) // allow everything
+      },
+      codecSerializePage = failingSerializer(TextPage("foreign"))
+    ) // index 0, after the entry above
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe
+        .afterPopStates(1) { spy.browserBack() }
+        .map { _ =>
+          asked shouldBe Nil // We don't ask the guard about moves onto entries without our index.
+          withClue("the page comes from the entry, which then has neither index nor page: ") {
+            expectIndexOnly(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
+          }
+          takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode TextPage(foreign)")
+        }
+        .flatMap { _ =>
+          HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
+            asked shouldBe Nil
+            expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+          }
+        }
+        .flatMap { _ =>
+          HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+            asked shouldBe Nil
+            withClue("the page now comes from the URL, without a decode error: ") {
+              expectIndexOnly(router, TextPage("foreign"), "/app/test/foreign", navigationIndex = null)
+              takeUnhandledErrors().map(_.getMessage) shouldBe List("Test codec failed to encode TextPage(foreign)")
+            }
             spy.moves shouldBe Nil
           }
         }

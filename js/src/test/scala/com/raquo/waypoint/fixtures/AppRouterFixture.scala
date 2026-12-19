@@ -76,9 +76,10 @@ with PerTestOwner { this: Suite =>
   /** History state in Waypoint's format, `{waypoint: {index, page}}`, for tests that write it
     * themselves. Built by hand, not with `HistoryCodec`, so that the tests check the format.
     *
+    * @param navigationIndex an Int, or `null` for an entry where the router does not know the index
     * @param pageStr serialized page, or `null` for an entry with only the index
     */
-  protected def ourState(navigationIndex: Int, pageStr: String): js.Object = {
+  protected def ourState(navigationIndex: js.Any, pageStr: String): js.Object = {
     js.Dynamic.literal(waypoint = js.Dynamic.literal(index = navigationIndex, page = pageStr))
   }
 
@@ -172,7 +173,7 @@ with PerTestOwner { this: Suite =>
     router: Router[AppPage],
     page: AppPage,
     relativeUrl: String,
-    navigationIndex: Int
+    navigationIndex: js.Any
   )(implicit
     pos: scalactic.source.Position
   ): Assertion = {

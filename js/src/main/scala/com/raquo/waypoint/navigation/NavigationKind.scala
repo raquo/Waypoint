@@ -32,13 +32,15 @@ object NavigationKind {
   /** Browser "forward" navigation. */
   case object Forward extends BrowserInitiated
 
-  /** Usually, navigation caused by a change to the URL's hash / fragment.
+  /** Navigation caused by a change to the URL's `#fragment`.
     *
-    * More precisely, the browser moved to a history entry that has no Waypoint state. Usually
-    * that's a new entry created by a `#fragment` change, but browsers don't tell us that for sure.
-    * It can also be Back / Forward to an entry without our state, e.g. one that other code added
-    * with `history.pushState`. Either way, Waypoint handles it as a new entry right after the
-    * current one.
+    * More precisely, the browser moved to a history entry with `null` state. That's a new entry
+    * created by a `#fragment` change, right after the current one. (Waypoint saves its state in
+    * every other entry, and other code must not add entries, see the README.)
+    *
+    * Waypoint saves its index in the new entry right away, even if the navigation is then
+    * prevented or superseded. So if the user comes back to that entry later, that's a
+    * [[Back]] / [[Forward]] navigation, like for any other entry.
     */
   case object HashChange extends BrowserInitiated
 }

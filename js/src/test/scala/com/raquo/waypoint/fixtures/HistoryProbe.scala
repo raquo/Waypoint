@@ -21,12 +21,14 @@ object HistoryProbe {
     */
   val defaultSettleMs: Double = 50
 
-  /** Default quiet period for [[afterPopStatesSettle]], which must outlast a traversal the
-    * browser defers rather than one it cascades.
+  /** Default quiet period for [[afterPopStatesSettle]]: it must outlast the gap between a burst's
+    * events and the `popstate` of the router's undo that follows them.
     *
-    * Measured: with two `history.back()` calls queued together, Chrome drops the first undo the
-    * router requests and delivers the second's `popstate` 11-21ms after the burst's last event.
-    * A 20ms window sat right on that boundary and flaked; this leaves real margin.
+    * Measured in headless Chrome, 20 runs each, with the router preventing every move: after 2
+    * or 3 quick Backs, the undo's `popstate` came at most 9 ms after the previous event. The
+    * browser also drops undos: for 2 Backs the router asked for 2 undos and got 1 `popstate`
+    * (see `RapidPressesSpec` and `HistoryEventsSpec`). An earlier router measured 11-21 ms here, and a 20 ms window
+    * flaked, so this leaves a wide margin.
     */
   val defaultBurstQuietMs: Double = 100
 
@@ -165,9 +167,9 @@ object HistoryProbe {
   /** Runs `action` and resolves, with the number of `popstate` events seen, once none has
     * arrived for `quietMs`.
     *
-    * For bursts, where the exact count is not predictable: the browser may coalesce traversals
-    * queued in the same tick, and deliver no event at all for one it merged away. Such a test
-    * asserts on the state the burst settles into, not on how many events it took to get there.
+    * For bursts, where the exact count is not predictable: the browser can merge traversals
+    * queued in the same tick, and send no event at all for one it merged away (see
+    * `HistoryEventsSpec`).
     *
     * Never settling is itself the failure to catch — an undo the router does not recognize as
     * its own becomes an endless bounce — so the overall timeout is what reports it.

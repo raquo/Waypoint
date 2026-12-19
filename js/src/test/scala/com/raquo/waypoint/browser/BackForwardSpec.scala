@@ -327,4 +327,60 @@ class BackForwardSpec extends BrowserNavigationSpec {
         }
     }
   }
+
+  it("if replaceState throws while it commits an allowed Back, reports the error, and still follows the browser") {
+
+    // The browser is already on the entry, so the router commits it even if it can't write it.
+    val router = makeRouter()
+    router.pushState(LoginPage) // index 1
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      withThrowingHistoryMethodAsync("replaceState") {
+        HistoryProbe.afterPopStates(1) { spy.browserBack() }
+      }.map { _ =>
+        takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
+        withClue("the entry keeps the state saved when it was pushed: ") {
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+        }
+        dom.document.title shouldBe "LoginPage"
+        spy.moves shouldBe Nil
+      }.flatMap { _ =>
+        HistoryProbe.afterPopStates(1) { spy.browserForward() }.map { _ =>
+          expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+          spy.moves shouldBe Nil
+        }
+      }
+    }
+  }
+
+  it("does not get the page title for a Back that the guard prevents") {
+
+    var prevent = false
+    val router = makeRouter(
+      preventNavigation = _ => EventStream.fromValue(prevent),
+      getPageTitle = { page =>
+        if (page == LoginPage && prevent) {
+          throw new Exception("Test title failed for LoginPage")
+        } else {
+          page.toString
+        }
+      }
+    )
+
+    router.pushState(LoginPage) // index 1
+    router.pushState(SignupPage) // index 2
+
+    HistorySpy.useAsync { spy =>
+      prevent = true
+      HistoryProbe
+        .afterPopStates(2) { spy.browserBack() }
+        .map { _ =>
+          spy.moves shouldBe List(1)
+          expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+          dom.document.title shouldBe "SignupPage"
+          takeUnhandledErrors() shouldBe Nil
+        }
+    }
+  }
 }

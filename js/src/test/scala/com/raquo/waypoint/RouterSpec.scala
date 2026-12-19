@@ -127,6 +127,39 @@ class RouterSpec extends FreshHistorySpec {
     takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LibraryPage(700)")
   }
 
+  it("gets the page title only for navigations that the guard allows") {
+
+    var titlesAsked = List.empty[AppPage]
+    var prevent = true
+    val router = makeRouter(
+      preventNavigation = _ => EventStream.fromValue(prevent),
+      getPageTitle = { page =>
+        titlesAsked = titlesAsked :+ page
+        if (page == LoginPage) {
+          throw new Exception(s"Test title failed for $page")
+        } else {
+          page.toString
+        }
+      }
+    )
+    titlesAsked shouldBe List(LibraryPage(700)) // the initial load
+    titlesAsked = Nil
+
+    router.pushState(LoginPage)
+    router.replaceState(LoginPage)
+    withClue("a prevented navigation must not get the title, or report its error: ") {
+      titlesAsked shouldBe Nil
+      takeUnhandledErrors() shouldBe Nil
+    }
+    expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+
+    prevent = false
+    router.pushState(LoginPage)
+    titlesAsked shouldBe List(LoginPage)
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test title failed for LoginPage")
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+  }
+
   it("an async guard stream that errors fails open, reports the error, and does not wedge the router") {
 
     // A guard that *emits an error* (as opposed to answering true/false) is treated like a guard
@@ -366,6 +399,22 @@ class RouterSpec extends FreshHistorySpec {
     }
   }
 
+  it("unsubscribes from a guard's stream that answers as soon as it starts") {
+
+    // Then the guard answers before the router has the stream's subscription.
+    var stops = 0
+    val router = makeRouter(preventNavigation = { _ =>
+      EventStream.fromCustomSource[Boolean](
+        start = (fireValue, _, _, _) => fireValue(false),
+        stop = _ => stops += 1
+      )
+    })
+
+    router.pushState(LoginPage)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+    stops shouldBe 1
+  }
+
   // -- Initial load on an entry that already has state (e.g. after a reload)
 
   it("on load, keeps the index already saved in the current entry") {
@@ -405,18 +454,29 @@ class RouterSpec extends FreshHistorySpec {
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 6)
   }
 
-  it("on load, starts from 0 on an entry with state that is not ours, and saves its own state") {
+  it("on load on an entry with state that is not ours, saves its own state without an index") {
+    // The router doesn't know where this entry is relative to the entries around it, so it
+    // doesn't guess its index. (Unlike a new entry with null state, which starts from 0.)
     dom.window.history.pushState("someone-else's-state", "", "/hello/login")
     val first = reloadRouter(owner = newOwner())
     takeUnhandledErrors().map(_.getMessage) shouldBe List("[Waypoint] Unable to deserialize history state: \"someone-else's-state\"")
-    expectCurrent(first, LoginPage, "/hello/login", navigationIndex = 0)
+    expectCurrent(first, LoginPage, "/hello/login", navigationIndex = null)
 
     // A string is read as a page saved by Waypoint v10.0.0-M7 or older, so it fails to decode.
     // An object without our field is just someone else's state: nothing of ours to decode, no error.
     dom.window.history.pushState(js.Dynamic.literal(foo = 1), "", "/signup/test")
     val second = reloadRouter(owner = newOwner())
     takeUnhandledErrors() shouldBe Nil
-    expectCurrent(second, SignupPage, "/signup/test", navigationIndex = 0)
+    expectCurrent(second, SignupPage, "/signup/test", navigationIndex = null)
+
+    withClue("a replace on such an entry keeps it without an index: ") {
+      second.replaceState(TextPage("replaced"))
+      expectCurrent(second, TextPage("replaced"), "/app/test/replaced", navigationIndex = null)
+    }
+    withClue("a push from such an entry starts counting from 0 again: ") {
+      second.pushState(LoginPage)
+      expectCurrent(second, LoginPage, "/hello/login", navigationIndex = 0)
+    }
   }
 
   it("on load, reads our index and page even if other code added fields to the state, and then saves only ours") {
@@ -432,13 +492,13 @@ class RouterSpec extends FreshHistorySpec {
     }
   }
 
-  it("on load on an entry whose field of ours is broken, reports it, and starts from 0") {
+  it("on load on an entry whose field of ours is broken, reports it, and saves its own state without an index") {
     dom.window.history.pushState(js.Dynamic.literal(waypoint = "hello"), "", "/hello/login")
     val router = reloadRouter()
     takeUnhandledErrors().map(_.getMessage) shouldBe List(
       """[Waypoint] Unable to deserialize history state: {"waypoint":"hello"}"""
     )
-    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 0)
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = null)
   }
 
   it("after the initial load fails, navigates without asking the guard") {
@@ -463,5 +523,40 @@ class RouterSpec extends FreshHistorySpec {
     router.pushState(LoginPage)
     expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 2)
     guardCalls shouldBe 1
+  }
+
+  it("if pushState throws, reports the error, and stays on the current page and history entry") {
+    dom.document.title = "Before"
+    val router = makeRouter()
+    router.pushState(LoginPage) // index 1
+    val entriesBefore = HistoryProbe.length
+
+    withThrowingHistoryMethod("pushState") {
+      router.pushState(SignupPage)
+    }
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test pushState failed")
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+    HistoryProbe.length shouldBe entriesBefore
+    dom.document.title shouldBe "LoginPage"
+
+    withClue("the router still counts from the entry it's on: ") {
+      router.pushState(SignupPage)
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+    }
+  }
+
+  it("if replaceState throws, reports the error, and stays on the current page") {
+    val router = makeRouter()
+    router.pushState(LoginPage) // index 1
+
+    withThrowingHistoryMethod("replaceState") {
+      router.replaceState(SignupPage)
+    }
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
+    expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+    dom.document.title shouldBe "LoginPage"
+
+    router.replaceState(SignupPage)
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
   }
 }

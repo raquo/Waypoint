@@ -66,6 +66,10 @@ the anchor.
 - `HistorySpy` records the moves the router makes (`back` / `forward` / `go`). Use its
   `browserBack` / `browserForward` / `browserGo` for the test's own moves, so they aren't recorded.
 - Assert on `history.length` only as a difference within one test, never as an absolute value.
+  - **After a `pushState` or hash change cancels a `history.go` that's on its way, Chrome's
+    `history.length` is stale:** it shows the count from before the push / hash change, until the
+    next Back / Forward. The entries themselves are right. So check the length only after a Back
+    / Forward (see `HistoryEventsSpec`).
 - **Airstream's unhandled errors fail the test**, unless the test takes them with
   `takeUnhandledErrors()` and checks them. `FreshHistorySpec` collects them for every test.
 
