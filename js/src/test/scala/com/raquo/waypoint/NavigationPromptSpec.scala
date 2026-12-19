@@ -89,6 +89,22 @@ class NavigationPromptSpec extends FreshHistorySpec {
     }
   }
 
+  /** Logs the page of each request that `prompt.signal` emits. Returns the log so far. */
+  private def logRequests[Data](prompt: NavigationPrompt[AppPage, Data]): () => List[Option[AppPage]] = {
+    var log = List.empty[Option[AppPage]]
+    prompt.signal.foreach(r => log = log :+ r.map(_.nav.toPage))(using testOwner)
+    () => log
+  }
+
+  /** Logs the current page and whether a request is open, as they change together. Returns the log so far. */
+  private def logPageAndOpen[Data](router: Router[AppPage], prompt: NavigationPrompt[AppPage, Data]): () => List[String] = {
+    var log = List.empty[String]
+    router.currentPageSignal.combineWith(prompt.signal.map(_.isDefined)).foreach {
+      case (page, isOpen) => log = log :+ s"$page open=$isOpen"
+    }(using testOwner)
+    () => log
+  }
+
   /** The dialog, as in the README: the data, the navigation, and the two buttons. */
   private def renderDialog(request: NavigationPrompt.Request[AppPage, String], log: MountLog): HtmlElement = {
     div(
@@ -169,21 +185,17 @@ class NavigationPromptSpec extends FreshHistorySpec {
       val prompt = new NavigationPrompt[AppPage, Unit]
       val router = makeRouter(preventNavigation = nav => prompt.ask(nav))
 
-      var log = List.empty[String]
-      val sub = router.currentPageSignal.combineWith(prompt.signal.map(_.isDefined)).foreach {
-        case (page, isOpen) => log = log :+ s"$page open=$isOpen"
-      }(using testOwner)
+      val log = logPageAndOpen(router, prompt)
 
       router.pushState(LoginPage)
       prompt.signal.now().get.allow()
 
-      log shouldBe List(
+      log() shouldBe List(
         "LibraryPage(700) open=false",
         "LibraryPage(700) open=true",
         "LibraryPage(700) open=false",
         "LoginPage open=false"
       )
-      sub.kill()
       expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
     }
 
@@ -341,27 +353,96 @@ class NavigationPromptSpec extends FreshHistorySpec {
       val prompt = new NavigationPrompt[AppPage, Unit]
       val router = makeRouter(preventNavigation = nav => prompt.ask(nav))
 
-      var log = List.empty[Option[AppPage]]
-      prompt.signal.foreach(r => log = log :+ r.map(_.nav.toPage))(using testOwner)
+      val log = logRequests(prompt)
 
       router.pushState(LoginPage)
       prompt.signal.now().get.prevent()
 
-      log shouldBe List(None, Some(LoginPage), None)
+      log() shouldBe List(None, Some(LoginPage), None)
     }
 
-    it("emits None between two requests when a navigation replaces another") {
-      // This documents the current behaviour: the old dialog closes before the new one opens.
+    it("goes from the old request straight to the new one when a navigation replaces another") {
       val prompt = new NavigationPrompt[AppPage, Unit]
       val router = makeRouter(preventNavigation = nav => prompt.ask(nav))
 
-      var log = List.empty[Option[AppPage]]
-      prompt.signal.foreach(r => log = log :+ r.map(_.nav.toPage))(using testOwner)
+      val log = logRequests(prompt)
+
+      router.pushState(LoginPage)
+      router.pushState(SignupPage)
+      router.replaceState(TextPage("c"))
+
+      log() shouldBe List(None, Some(LoginPage), Some(SignupPage), Some(TextPage("c")))
+    }
+
+    it("goes from the old request straight to the new one inside a transaction") {
+      val prompt = new NavigationPrompt[AppPage, Unit]
+      val router = makeRouter(preventNavigation = nav => prompt.ask(nav))
+      val bus = new EventBus[AppPage]
+      bus.events.foreach(router.pushState(_))(using testOwner)
+
+      val log = logRequests(prompt)
+
+      bus.emit(LoginPage)
+      bus.emit(SignupPage)
+
+      log() shouldBe List(None, Some(LoginPage), Some(SignupPage))
+    }
+
+    it("closes the prompt before the page changes when the navigation that replaced it is allowed right away") {
+      val prompt = new NavigationPrompt[AppPage, Unit]
+      val router = makeRouter(preventNavigation = nav =>
+        if (nav.toPage == LoginPage) prompt.ask(nav) else EventStream.fromValue(false)
+      )
+
+      val log = logPageAndOpen(router, prompt)
 
       router.pushState(LoginPage)
       router.pushState(SignupPage)
 
-      log shouldBe List(None, Some(LoginPage), None, Some(SignupPage))
+      log() shouldBe List(
+        "LibraryPage(700) open=false",
+        "LibraryPage(700) open=true",
+        "LibraryPage(700) open=false",
+        "SignupPage open=false"
+      )
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+    }
+
+    it("closes the prompt when the navigation that replaced it is prevented right away") {
+      val prompt = new NavigationPrompt[AppPage, Unit]
+      val router = makeRouter(preventNavigation = nav =>
+        if (nav.toPage == LoginPage) prompt.ask(nav) else EventStream.fromValue(true)
+      )
+
+      val log = logRequests(prompt)
+
+      router.pushState(LoginPage)
+      router.pushState(SignupPage)
+
+      log() shouldBe List(None, Some(LoginPage), None)
+      expectCurrent(router, LibraryPage(700), "/app/library/700", navigationIndex = 0)
+    }
+
+    it("closes the prompt before the page changes when `preventNavigation` throws for the navigation that replaced it") {
+      val err = new Exception("guard failed")
+      val prompt = new NavigationPrompt[AppPage, Unit]
+      val router = makeRouter(preventNavigation = nav =>
+        if (nav.toPage == LoginPage) prompt.ask(nav) else throw err
+      )
+
+      val log = logPageAndOpen(router, prompt)
+
+      router.pushState(LoginPage)
+      router.pushState(SignupPage)
+
+      takeUnhandledErrors() shouldBe List(err)
+      log() shouldBe List(
+        "LibraryPage(700) open=false",
+        "LibraryPage(700) open=true",
+        "LibraryPage(700) open=false",
+        "SignupPage open=false"
+      )
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
     }
 
     it("ignores answers to the request of a navigation that another navigation replaced") {
@@ -458,17 +539,31 @@ class NavigationPromptSpec extends FreshHistorySpec {
         if (nav.toPage == LoginPage) prompt.ask(nav) else EventStream.fromValue(false)
       )
 
-      var log = List.empty[Option[AppPage]]
-      prompt.signal.foreach(r => log = log :+ r.map(_.nav.toPage))(using testOwner)
+      val log = logRequests(prompt)
 
       router.pushState(SignupPage)
 
-      log shouldBe List(None)
+      log() shouldBe List(None)
       expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
     }
   }
 
   describe("NavigationPrompt.ask (lower-level), more") {
+
+    it("closes the old dialog before it opens the new one when a navigation replaces another") {
+      // Unlike `new NavigationPrompt`, in case the app's dialogs share something that can't be
+      // open twice, e.g. a dialog library with a single dialog.
+      var events = List.empty[String]
+      val router = makeRouter(preventNavigation = nav => NavigationPrompt.ask { _ =>
+        events = events :+ s"open ${nav.toPage}"
+        () => events = events :+ s"close ${nav.toPage}"
+      })
+
+      router.pushState(LoginPage)
+      router.pushState(SignupPage)
+
+      events shouldBe List("open LoginPage", "close LoginPage", "open SignupPage")
+    }
 
     it("answers with `resolve`") {
       val dialogs = new Dialogs
@@ -670,6 +765,8 @@ class NavigationPromptSpec extends FreshHistorySpec {
       val log = new MountLog
       val container = mount(renderApp(router, prompt, log))
 
+      val emitted = logRequests(prompt)
+
       router.pushState(LoginPage) // index 1
       router.pushState(SignupPage) // index 2
       router.pushState(TextPage("c")) // index 3
@@ -684,6 +781,7 @@ class NavigationPromptSpec extends FreshHistorySpec {
           }
           .map { _ =>
             log.take() shouldBe List("unmount dialog SignupPage", "mount dialog LoginPage")
+            emitted() shouldBe List(None, Some(SignupPage), Some(LoginPage))
             dialogs(container).map(_.textContent) shouldBe List("Discard?Back: /hello/loginStayLeave")
             router.currentPageSignal.now() shouldBe TextPage("c")
 
@@ -696,6 +794,33 @@ class NavigationPromptSpec extends FreshHistorySpec {
               "mount page LoginPage"
             )
             expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+          }
+      }
+    }
+
+    it("closes the dialog when the user goes Forward again, back to the page that the app shows") {
+      val prompt = new NavigationPrompt[AppPage, String]
+      val router = makeRouter(preventNavigation = askOnBrowserMoves(prompt))
+      val log = new MountLog
+      val container = mount(renderApp(router, prompt, log))
+
+      router.pushState(LoginPage) // index 1
+      router.pushState(SignupPage) // index 2
+      log.take()
+
+      HistorySpy.useAsync { spy =>
+        HistoryProbe
+          .afterPopStates(1) { spy.browserBack() }
+          .flatMap { _ =>
+            log.take() shouldBe List("mount dialog LoginPage")
+            HistoryProbe.afterPopStates(1) { spy.browserForward() }
+          }
+          .map { _ =>
+            spy.moves shouldBe Nil
+            log.take() shouldBe List("unmount dialog LoginPage")
+            prompt.signal.now() shouldBe None
+            dialogs(container) shouldBe Nil
+            expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
           }
       }
     }

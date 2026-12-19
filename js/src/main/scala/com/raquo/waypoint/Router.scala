@@ -225,7 +225,11 @@ class Router[BasePage](
 
   // --
 
-  popStateEvents.foreach(handlePopState)(using owner)
+  // A navigation that replaces a pending one lets `NavigationPrompt` go from the old request
+  // straight to the new one, see `NavigationPrompt.deferClosesWhile`.
+  popStateEvents.foreach { ev =>
+    NavigationPrompt.deferClosesWhile(handlePopState(ev))
+  }(using owner)
 
   // --
 
@@ -289,7 +293,11 @@ class Router[BasePage](
     * [[https://developer.mozilla.org/en-US/docs/Web/API/History_API History API @ MDN]]
     */
   def pushState(page: BasePage): Unit = {
-    Try(submitNavigation(navigationRequestFromPage(page, replace = false))) match {
+    Try(
+      NavigationPrompt.deferClosesWhile(
+        submitNavigation(navigationRequestFromPage(page, replace = false))
+      )
+    ) match {
       case Success(_) => ()
       case Failure(err) => AirstreamError.sendUnhandledError(err)
     }
@@ -305,7 +313,11 @@ class Router[BasePage](
     * [[https://developer.mozilla.org/en-US/docs/Web/API/History_API History API @ MDN]]
     */
   def replaceState(page: BasePage): Unit = {
-    Try(submitNavigation(navigationRequestFromPage(page, replace = true))) match {
+    Try(
+      NavigationPrompt.deferClosesWhile(
+        submitNavigation(navigationRequestFromPage(page, replace = true))
+      )
+    ) match {
       case Success(_) => ()
       case Failure(err) => AirstreamError.sendUnhandledError(err)
     }
@@ -783,6 +795,9 @@ class Router[BasePage](
   }
 
   private def commitNavigation(request: NavigationRequest[BasePage]): Unit = {
+    // Close the dialogs of the navigations that this one replaced before the new page renders.
+    NavigationPrompt.closeDeferred()
+
     // The index of the entry that we write. We count from the entry the browser is on. That's
     // not the app's entry if this push / replace superseded a pending Back / Forward. We read
     // `browserIndexOpt` now, not when the navigation was requested, because our undo can land
@@ -919,6 +934,8 @@ class Router[BasePage](
     * the user keeps pressing Back / Forward (see HistoryEventsSpec).
     */
   private def restoreCommittedEntry(): Unit = {
+    NavigationPrompt.closeDeferred()
+
     if (appEntryIsGone) {
       // `appEntryIsGone` is only set when we have a committed entry.
       committedEntryOpt.foreach { entry =>

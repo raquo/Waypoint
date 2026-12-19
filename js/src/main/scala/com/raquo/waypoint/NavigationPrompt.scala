@@ -2,9 +2,10 @@ package com.raquo.waypoint
 
 import com.raquo.laminar.api.L._
 
+import scala.collection.mutable
 import scala.util.Try
 
-/** Asks the user to confirm a navigation in your own dialog. Use one instance per Router.
+/** Asks the user to confirm a navigation in your own dialog. Use one instance, next to your Router.
   *
   * {{{
   *   val prompt = new NavigationPrompt[Page, String]
@@ -35,8 +36,16 @@ final class NavigationPrompt[Page, Data] {
 
   private val requestVar: Var[Option[NavigationPrompt.Request[Page, Data]]] = Var(None)
 
-  /** The request that the dialog shows, if any. You render it. */
-  val signal: StrictSignal[Option[NavigationPrompt.Request[Page, Data]]] = requestVar.signal
+  /** The request that the dialog shows, if any. You render it.
+    *
+    * When a navigation replaces another, and you ask about both, this goes from the old request
+    * straight to the new one, without `None` in between.
+    */
+  val signal: StrictSignal[Option[NavigationPrompt.Request[Page, Data]]] = {
+    // `Request` doesn't override `equals`, so this compares requests by reference. It skips the
+    // update that closes a request that the next one already replaced.
+    requestVar.signal.distinct
+  }
 
   /** Call this in `preventNavigation`. The dialog opens when the Router starts waiting for
     * this answer, and closes when the user answers, or when another navigation replaces this one.
@@ -48,7 +57,9 @@ final class NavigationPrompt[Page, Data] {
       val request = new NavigationPrompt.Request(nav, data, answer)
       requestVar.set(Some(request))
       // Close only this request's dialog: the next one may already be open.
-      () => requestVar.update(_.filterNot(_ eq request))
+      () => NavigationPrompt.closeOrDefer {
+        () => requestVar.update(_.filterNot(_ eq request))
+      }
     }
   }
 
@@ -133,10 +144,6 @@ object NavigationPrompt {
         closeFOpt = None
       }
     }
-
-    private def runCloseF(closeF: () => Unit): Unit = {
-      Try(closeF()).failed.foreach(AirstreamError.sendUnhandledError)
-    }
   }
 
   // -- Logic --
@@ -170,5 +177,59 @@ object NavigationPrompt {
         currentAnswer = None
       }
     )
+  }
+
+  // -- Router integration --
+
+  /** True while the Router may replace a pending navigation, see [[deferClosesWhile]]. */
+  private var isDeferringCloses: Boolean = false
+
+  /** Closes of `NavigationPrompt` requests, deferred by [[deferClosesWhile]]. */
+  private val deferredCloses: mutable.Buffer[() => Unit] = mutable.Buffer()
+
+  /** The Router calls this when a navigation comes in. It may replace a pending navigation, and
+    * then ask `preventNavigation` about the new one.
+    *
+    * A `NavigationPrompt` that closes in `body` keeps its request until `body` ends, or until the
+    * Router acts on a navigation, see [[closeDeferred]]. So if the new navigation opens a request
+    * in the same prompt, its `signal` goes from the old request straight to the new one.
+    *
+    * Only `NavigationPrompt` defers its closes: the lower-level [[ask]] still calls `closeF`
+    * before the next `openF`, in case your dialogs share something that can't be open twice.
+    */
+  private[waypoint] def deferClosesWhile(body: => Unit): Unit = {
+    if (isDeferringCloses) {
+      body
+    } else {
+      isDeferringCloses = true
+      try {
+        body
+      } finally {
+        isDeferringCloses = false
+        closeDeferred()
+      }
+    }
+  }
+
+  /** Closes the requests that [[deferClosesWhile]] kept open. The Router calls this before it
+    * changes the page or the URL, so that their dialogs are gone before the new page renders.
+    */
+  private[waypoint] def closeDeferred(): Unit = {
+    val closes = deferredCloses.toList
+    deferredCloses.clear()
+    closes.foreach(runCloseF)
+  }
+
+  /** Reports the error if `closeF` throws, so that the answer still goes through. */
+  private def runCloseF(closeF: () => Unit): Unit = {
+    Try(closeF()).failed.foreach(AirstreamError.sendUnhandledError)
+  }
+
+  private def closeOrDefer(close: () => Unit): Unit = {
+    if (isDeferringCloses) {
+      deferredCloses += close
+    } else {
+      close()
+    }
   }
 }
