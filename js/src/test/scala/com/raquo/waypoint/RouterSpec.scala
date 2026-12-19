@@ -559,4 +559,35 @@ class RouterSpec extends FreshHistorySpec {
     router.replaceState(SignupPage)
     expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
   }
+
+  it("if replaceState throws on initial load, reports the error, and still starts on the page") {
+
+    // The browser is on the initial entry whether or not we could write our state in it, so the
+    // app starts on its page, like a Back / Forward whose write fails.
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = withThrowingHistoryMethod("replaceState") {
+      makeRouter(
+        initialRelativeUrl = "/hello/login",
+        preventNavigation = { ev =>
+          asked = asked :+ ev
+          EventStream.fromValue(false)
+        }
+      )
+    }
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
+    router.currentPageSignal.now() shouldBe LoginPage
+    dom.window.location.href shouldBe (origin + "/hello/login")
+    dom.document.title shouldBe "LoginPage"
+    withClue("the entry keeps the null state it was loaded with: ") {
+      HistoryProbe.state shouldBe (null: js.Any)
+    }
+
+    withClue("the app has a page, so the guard is asked as usual, and the push counts from the initial entry: ") {
+      router.pushState(SignupPage)
+      asked shouldBe List(
+        NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test")
+      )
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+    }
+  }
 }

@@ -7,6 +7,8 @@ import com.raquo.waypoint.fixtures.AppPage._
 import com.raquo.waypoint.navigation.NavigationKind
 import org.scalajs.dom
 
+import scala.scalajs.js
+
 /** Back / Forward between our own entries: committed when allowed, undone when prevented.
   *
   * See [[BrowserNavigationSpec]] for how these tests work.
@@ -381,6 +383,40 @@ class BackForwardSpec extends BrowserNavigationSpec {
           dom.document.title shouldBe "SignupPage"
           takeUnhandledErrors() shouldBe Nil
         }
+    }
+  }
+
+  it("if replaceState threw on initial load, the next push saves the index in the initial entry, so going Back to it is a Back") {
+
+    // Without our index, the initial entry would look like a new hash change entry when we go
+    // Back to it.
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = withThrowingHistoryMethod("replaceState") {
+      makeRouter(
+        initialRelativeUrl = "/hello/login",
+        preventNavigation = { ev =>
+          asked = asked :+ ev
+          EventStream.fromValue(false)
+        }
+      )
+    }
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
+    HistoryProbe.state shouldBe (null: js.Any)
+
+    router.pushState(SignupPage) // index 1, and index 0 saved in the initial entry
+    expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 1)
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        asked shouldBe List(
+          NavigationEvent[AppPage](LoginPage, SignupPage, NavigationKind.Push, "/signup/test"),
+          NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+        )
+        withClue("the Back's commit saves the page in the initial entry: ") {
+          expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 0)
+        }
+        spy.moves shouldBe Nil
+      }
     }
   }
 }

@@ -490,4 +490,38 @@ class ReloadSpec extends BrowserNavigationSpec {
     )
     expectCurrent(router, NotePage(1, 2, 0), "/app/library/1/note/2", navigationIndex = 1)
   }
+
+  it("on reload, if replaceState throws, reports the error, and keeps the entry's index, so Back still works") {
+
+    val firstPageOwner = newOwner()
+    val first = makeRouter(owner = firstPageOwner)
+    first.pushState(LoginPage) // index 1
+    first.pushState(SignupPage) // index 2
+    firstPageOwner.killSubscriptions()
+
+    var asked = List.empty[NavigationEvent[AppPage]]
+    val router = withThrowingHistoryMethod("replaceState") {
+      reloadRouter(
+        preventNavigation = { ev =>
+          asked = asked :+ ev
+          EventStream.fromValue(false)
+        }
+      )
+    }
+    takeUnhandledErrors().map(_.getMessage) shouldBe List("Test replaceState failed")
+    withClue("the entry keeps the state saved before the reload: ") {
+      expectCurrent(router, SignupPage, "/signup/test", navigationIndex = 2)
+    }
+    dom.document.title shouldBe "SignupPage"
+
+    HistorySpy.useAsync { spy =>
+      HistoryProbe.afterPopStates(1) { spy.browserBack() }.map { _ =>
+        asked shouldBe List(
+          NavigationEvent[AppPage](SignupPage, LoginPage, NavigationKind.Back, "/hello/login")
+        )
+        expectCurrent(router, LoginPage, "/hello/login", navigationIndex = 1)
+        spy.moves shouldBe Nil
+      }
+    }
+  }
 }

@@ -208,6 +208,9 @@ class Router[BasePage](
 
       // Save our index in this entry, and the page if we have one. Without our state, going Back
       // to this entry would look like a new hash change entry, i.e. a step forward.
+      // If `replaceState` throws, the browser is still on this entry, so we still start on this
+      // page. The entry keeps its old state. If that's null, our next push saves our index in it
+      // (see `writeAppEntry`).
       writeAppEntry(initialEntry, push = false)
       initialPageTitleOpt.foreach(replacePageTitle)
 
@@ -809,12 +812,10 @@ class Router[BasePage](
     // in it, so that a new hash change entry gets our index, an entry saved by Waypoint
     // v10.0.0-M7 or older gets the current format, and a page that we could not decode doesn't
     // fail again.
-    val historyWriteTry = Try(writeAppEntry(
+    val isWritten = writeAppEntry(
       entry = entry,
       push = request.kind == NavigationKind.Push
-    ))
-
-    historyWriteTry.failed.foreach(AirstreamError.sendUnhandledError)
+    )
 
     // We update our state only after writing the history, so that if that throws, our state
     // still matches the browser's.
@@ -822,7 +823,7 @@ class Router[BasePage](
       case _: NavigationKind.BrowserInitiated =>
         true // Even if we could not write our state.
       case _: NavigationKind.RouterInitiated =>
-        historyWriteTry.isSuccess
+        isWritten
     }
     if (browserIsThere) {
       setCommittedEntry(entry)
@@ -840,32 +841,39 @@ class Router[BasePage](
     * if the entry has no page title.
     *
     * `pushState` / `replaceState` can throw, e.g. Safari throws after 100 calls in 10 seconds,
-    * and browsers can throw if the state is too large. This method lets that error through, and
-    * the caller decides what to do with it.
+    * and browsers can throw if the state is too large. Then we report the error, and return
+    * false. The caller decides whether the entry is still the app's entry.
     */
-  private def writeAppEntry(entry: CommittedEntry[BasePage], push: Boolean): Unit = {
-    val state = encodeEntryState(entry.indexOpt, entry.pageOpt)
-    val title = entry.pageTitleOpt.getOrElse(dom.document.title)
-    if (push) {
-      // If this push superseded a pending hash change, and saving the hash change entry's
-      // index failed when it arrived (see `handlePopState`), it still has null state. We
-      // save its index, so that going Back to it later is recognized as a Back. Otherwise it
-      // would look like a new hash change entry.
-      if (dom.window.history.state == null) {
-        saveIndexWithoutPage(browserIndexOpt)
+  private def writeAppEntry(
+    entry: CommittedEntry[BasePage],
+    push: Boolean
+  ): Boolean = {
+    val writeTry = Try {
+      val state = encodeEntryState(entry.indexOpt, entry.pageOpt)
+      val title = entry.pageTitleOpt.getOrElse(dom.document.title)
+      if (push) {
+        // If saving our state in the entry the browser is on failed, it may still have null
+        // state: a hash change entry whose index we could not save when it arrived (see
+        // `handlePopState`), or the initial entry. We save its index, so that going Back to it
+        // later is recognized as a Back. Otherwise it would look like a new hash change entry.
+        if (dom.window.history.state == null) {
+          saveIndexWithoutPage(browserIndexOpt)
+        }
+        dom.window.history.pushState(
+          statedata = state,
+          title = title,
+          url = entry.relativeUrl
+        )
+      } else {
+        dom.window.history.replaceState(
+          statedata = state,
+          title = title,
+          url = entry.relativeUrl
+        )
       }
-      dom.window.history.pushState(
-        statedata = state,
-        title = title,
-        url = entry.relativeUrl
-      )
-    } else {
-      dom.window.history.replaceState(
-        statedata = state,
-        title = title,
-        url = entry.relativeUrl
-      )
     }
+    writeTry.failed.foreach(AirstreamError.sendUnhandledError)
+    writeTry.isSuccess
   }
 
   /** `history.replaceState` with only our index, keeping the entry's URL and the document title.
@@ -917,8 +925,7 @@ class Router[BasePage](
         // If `replaceState` throws, the entry keeps its URL, but we still make it the app's
         // entry, so that later undos go to an entry that exists.
         val restoredEntry = entry.copy(indexOpt = browserIndexOpt)
-        Try(writeAppEntry(restoredEntry, push = false))
-          .failed.foreach(AirstreamError.sendUnhandledError)
+        writeAppEntry(restoredEntry, push = false)
         setCommittedEntry(restoredEntry)
       }
     } else if (!undoInFlight) {
